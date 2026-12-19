@@ -1,0 +1,159 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-version:
+    name: Resolve Release Tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    name: Build Linux Release (x86_64)
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: linux
+
+      - name: Build release daemon & tray
+        working-directory: linux
+        run: cargo build --release -p maxgus-daemon -p maxgus-tray
+
+      - name: Package maxgus-mirror-linux-x86_64.tar.gz
+        run: |
+          STAGE="$(mktemp -d)"
+          mkdir -p "${STAGE}/bin" "${STAGE}/systemd"
+          install -m 0755 linux/target/release/maxgus-mirror-daemon "${STAGE}/bin/maxgus-mirror-daemon"
+          install -m 0755 linux/target/release/maxgus-mirror-tray "${STAGE}/bin/maxgus-mirror-tray"
+          strip "${STAGE}/bin/maxgus-mirror-daemon" "${STAGE}/bin/maxgus-mirror-tray" || true
+          install -m 0644 linux/systemd/maxgus-mirror.service "${STAGE}/systemd/maxgus-mirror.service"
+          install -m 0644 linux/systemd/maxgus-mirror-tray.desktop "${STAGE}/systemd/maxgus-mirror-tray.desktop"
+          install -m 0755 install-linux.sh "${STAGE}/install-linux.sh"
+          install -m 0644 README.md "${STAGE}/README.md"
+
+          mkdir -p dist
+          tar -C "${STAGE}" -czf dist/maxgus-mirror-linux-x86_64.tar.gz .
+          (cd dist && sha256sum maxgus-mirror-linux-x86_64.tar.gz > maxgus-mirror-linux-x86_64.tar.gz.sha256)
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: dist/*
+
+  build-macos:
+    name: Build macOS Release (arm64)
+    needs: resolve-version
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and package Maxgus-mirror.app
+        run: |
+          chmod +x macos/scripts/package-app.sh
+          ./macos/scripts/package-app.sh --sign=- --version="${{ needs.resolve-version.outputs.version }}"
+
+      - name: Create DMG, ZIP, and mxmcli archives
+        run: |
+          mkdir -p dist
+          # 1. Drag-and-drop DMG with /Applications shortcut
+          DMG_STAGE="$(mktemp -d)"
+          cp -R macos/dist/Maxgus-mirror.app "${DMG_STAGE}/Maxgus-mirror.app"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+          hdiutil create \
+            -volname "Maxgus-mirror ${{ needs.resolve-version.outputs.tag }}" \
+            -srcfolder "${DMG_STAGE}" \
+            -ov -format UDZO \
+            dist/Maxgus-mirror-macos-arm64.dmg
+
+          # 2. Standalone zipped .app bundle
+          ditto -c -k --sequesterRsrc --keepParent \
+            macos/dist/Maxgus-mirror.app \
+            dist/Maxgus-mirror-macos-arm64.zip
+
+          # 3. Standalone mxmcli tarball
+          tar -C macos/dist/Maxgus-mirror.app/Contents/MacOS \
+            -czf dist/mxmcli-macos-arm64.tar.gz mxmcli
+
+          # 4. SHA-256 checksums
+          (
+            cd dist
+            shasum -a 256 Maxgus-mirror-macos-arm64.dmg > Maxgus-mirror-macos-arm64.dmg.sha256
+            shasum -a 256 Maxgus-mirror-macos-arm64.zip > Maxgus-mirror-macos-arm64.zip.sha256
+            shasum -a 256 mxmcli-macos-arm64.tar.gz > mxmcli-macos-arm64.tar.gz.sha256
+          )
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [resolve-version, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-version.outputs.tag }}
+          name: Maxgus-mirror ${{ needs.resolve-version.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ## Quick Install
+
+            ### Linux Host (Daemon + System Tray)
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/${{ needs.resolve-version.outputs.tag }}/install-linux.sh | bash -s -- --version ${{ needs.resolve-version.outputs.tag }}
+            ```
+
+            ### macOS Client (Apple Silicon, macOS 15+)
+            1. Download **`Maxgus-mirror-macos-arm64.dmg`** below and drag **Maxgus-mirror.app** to **Applications**.
+            2. Since release builds are ad-hoc signed, run once if Gatekeeper prompts:
+               ```bash
+               xattr -cr /Applications/Maxgus-mirror.app
+               ```
+          files: |
+            artifacts/*

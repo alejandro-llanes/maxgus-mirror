@@ -1,0 +1,19 @@
+[package]
+name = "maxgus-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "maxgus-mirror-daemon"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+maxgus-discovery = { path = "../maxgus-discovery" }
+maxgus-protocol = { path = "../maxgus-protocol" }
+maxgus-transport = { path = "../maxgus-transport" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

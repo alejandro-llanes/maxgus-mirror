@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Maxgus-mirror Tray
+Comment=System tray controller for Maxgus-mirror remote Wayland service
+Exec=%h/.local/bin/maxgus-mirror-tray
+Icon=preferences-desktop-remote-desktop
+Terminal=false
+Categories=System;Network;
+X-GNOME-Autostart-enabled=true
+StartupNotify=false

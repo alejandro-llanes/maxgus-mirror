@@ -1,0 +1,25 @@
+[package]
+name = "maxgus-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fuser.workspace = true
+libc.workspace = true
+maxgus-discovery = { path = "../maxgus-discovery" }
+maxgus-protocol = { path = "../maxgus-protocol" }
+maxgus-wayland = { path = "../maxgus-wayland" }
+quinn.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

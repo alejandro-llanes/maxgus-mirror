@@ -1,0 +1,136 @@
+; Maxgus-mirror Control Plane Wire Contract (Stream 0)
+; Encoding: 4-byte big-endian unsigned payload length prefix + RFC 8949 CBOR map
+; Max frame size: 16 MiB (16,777,216 bytes)
+;
+; Both linux/crates/maxgus-protocol (Rust / ciborium) and
+; macos/Sources/MaxgusProtocol (Swift) MUST conform to this schema.
+
+protocol_version = 1
+
+; Wire frame = uint32_be(len(payload)) || cbor(ControlEnvelope)
+ControlEnvelope = {
+  "version": uint,            ; currently 1
+  "request_id": uint,         ; monotonic correlation ID (0 for unsolicited events)
+  "message": ControlMessage
+}
+
+; Externally tagged map with a single key matching the variant name (snake_case).
+ControlMessage =
+    { "hello": Hello }
+  / { "hello_ack": HelloAck }
+  / { "heartbeat": Heartbeat }
+  / { "heartbeat_ack": HeartbeatAck }
+  / { "list_apps": ListApps }
+  / { "app_catalog": AppCatalog }
+  / { "get_app_icon": GetAppIcon }
+  / { "app_icon": AppIcon }
+  / { "launch_app": LaunchApp }
+  / { "launch_app_response": LaunchAppResponse }
+  / { "kill_app": KillApp }
+  / { "kill_app_response": KillAppResponse }
+  / { "clipboard_update": ClipboardUpdate }
+  / { "error": ProtocolError }
+
+Hello = {
+  "client_name": tstr,
+  "client_version": tstr,
+  "capabilities": [* tstr]
+}
+
+HelloAck = {
+  "daemon_version": tstr,
+  "hostname": tstr,
+  "capabilities": [* tstr]
+}
+
+Heartbeat = {
+  "timestamp_ms": uint
+}
+
+HeartbeatAck = {
+  "timestamp_ms": uint
+}
+
+ListApps = {
+  "include_hidden": bool
+}
+
+AppEntry = {
+  "id": tstr,                 ; desktop file ID, e.g. "org.gnome.Terminal"
+  "name": tstr,
+  "comment": tstr / null,
+  "categories": [* tstr],
+  "icon_name": tstr / null,
+  "terminal": bool
+}
+
+AppCatalog = {
+  "apps": [* AppEntry]
+}
+
+GetAppIcon = {
+  "app_id": tstr,
+  "preferred_size": uint      ; logical px, e.g. 64 or 128
+}
+
+AppIcon = {
+  "app_id": tstr,
+  "mime_type": tstr,          ; "image/png" or "image/svg+xml"
+  "data": bstr
+}
+
+LaunchApp = {
+  "app_id": tstr,
+  "args": [* tstr],
+  "scale_factor": uint        ; fixed-point 1/120 scale (e.g. 240 = 2.0x Retina)
+}
+
+LaunchAppResponse = {
+  "session_id": tstr,
+  "stream_id": uint,
+  "wayland_display": tstr
+}
+
+KillApp = {
+  "session_id": tstr
+}
+
+KillAppResponse = {
+  "session_id": tstr,
+  "terminated": bool
+}
+
+ClipboardUpdate = {
+  "mime_type": tstr,
+  "data": bstr
+}
+
+ProtocolError = {
+  "code": tstr,               ; e.g. "not_found", "launch_failed", "unsupported_version"
+  "message": tstr
+}
+
+; ---------------------------------------------------------------------------
+; Pairing Bootstrap Protocol (ALPN: "maxgus-mirror-pair/1")
+; Same length-prefixed CBOR framing: uint32_be(len(payload)) || cbor(PairMessage)
+; Used once per macOS client to exchange a single-use pairing token + PKCS#10 CSR
+; for the Host CA certificate and a CA-signed client mTLS certificate.
+; ---------------------------------------------------------------------------
+
+PairMessage =
+    { "pair_request": PairRequest }
+  / { "pair_response": PairResponse }
+  / { "pair_error": ProtocolError }
+
+PairRequest = {
+  "token": tstr,              ; single-use pairing token from `maxgus-mirror-daemon pair`
+  "client_name": tstr,        ; human-readable macOS device name
+  "csr_der": bstr             ; DER-encoded PKCS#10 CSR (private key stays on macOS)
+}
+
+PairResponse = {
+  "ca_cert_der": bstr,        ; DER-encoded Host CA X.509 certificate
+  "client_cert_der": bstr,    ; DER-encoded CA-signed client X.509 certificate
+  "hostname": tstr,
+  "daemon_version": tstr
+}

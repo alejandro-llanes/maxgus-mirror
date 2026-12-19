@@ -1,0 +1,184 @@
+; Maxgus-mirror Data Plane Wire Contract (QUIC Streams 1..N, one per app session)
+; Encoding: 4-byte big-endian unsigned payload length prefix + RFC 8949 CBOR map
+; Max frame size: 16 MiB (16,777,216 bytes)
+;
+; Coordinates use Wayland-native 24.8 signed fixed-point (1/256 logical px)
+; to avoid floating-point CBOR width ambiguity across languages.
+
+DataMessage =
+    ; Client -> Daemon (macOS -> Linux)
+    { "attach_session": AttachSession }
+  / { "attach_input": AttachSession }
+  / { "configure_window": ConfigureWindow }
+  / { "close_window": CloseWindow }
+  / { "window_focus": WindowFocus }
+  / { "pointer_motion": PointerMotion }
+  / { "pointer_leave": PointerLeave }
+  / { "pointer_button": PointerButton }
+  / { "pointer_axis": PointerAxis }
+  / { "keyboard_key": KeyboardKey }
+  / { "keyboard_modifiers": KeyboardModifiers }
+  / { "set_stream_mode": SetStreamMode }
+    ; Bidirectional (macOS <-> Linux)
+  / { "clipboard_update": DataClipboardUpdate }
+    ; Daemon -> Client (Linux -> macOS)
+  / { "session_ready": SessionReady }
+  / { "window_opened": WindowOpened }
+  / { "popup_opened": PopupOpened }
+  / { "window_metadata": WindowMetadata }
+  / { "window_hints": WindowHints }
+  / { "cursor_shape": CursorShape }
+  / { "window_closed": WindowClosed }
+  / { "frame_update": FrameUpdate }
+  / { "video_frame": VideoFrame }
+  / { "session_exited": SessionExited }
+  / { "data_error": DataError }
+
+AttachSession = {
+  "session_id": tstr
+}
+
+ConfigureWindow = {
+  "surface_id": uint,
+  "width": uint,
+  "height": uint,
+  "scale_factor": uint        ; fixed-point 1/120 scale (e.g. 240 = 2.0x)
+}
+
+CloseWindow = {
+  "surface_id": uint
+}
+
+WindowFocus = {
+  "surface_id": uint,
+  "focused": bool
+}
+
+PointerMotion = {
+  "surface_id": uint,
+  "x_fixed": int,             ; 1/256 logical px
+  "y_fixed": int,             ; 1/256 logical px
+  "time_ms": uint
+}
+
+PointerLeave = {
+  "surface_id": uint
+}
+
+PointerButton = {
+  "surface_id": uint,
+  "button": uint,             ; Linux evdev code (BTN_LEFT=0x110, BTN_RIGHT=0x111, BTN_MIDDLE=0x112)
+  "pressed": bool,
+  "time_ms": uint
+}
+
+PointerAxis = {
+  "surface_id": uint,
+  "dx_fixed": int,            ; 1/256 logical px horizontal scroll
+  "dy_fixed": int,            ; 1/256 logical px vertical scroll
+  "time_ms": uint
+}
+
+DataClipboardUpdate = {
+  "mime_type": tstr,          ; e.g. "text/plain;charset=utf-8", "image/png"
+  "data": bstr
+}
+
+WindowHints = {
+  "surface_id": uint,
+  "min_width": uint,          ; 0 = unconstrained
+  "min_height": uint,
+  "max_width": uint,          ; 0 = unconstrained
+  "max_height": uint
+}
+
+KeyboardKey = {
+  "surface_id": uint,
+  "keycode": uint,            ; Linux evdev scancode (KEY_A=30, KEY_ENTER=28, ...)
+  "pressed": bool,
+  "time_ms": uint
+}
+
+KeyboardModifiers = {
+  "surface_id": uint,
+  "depressed": uint,
+  "latched": uint,
+  "locked": uint,
+  "group": uint
+}
+
+SessionReady = {
+  "session_id": tstr
+}
+
+WindowOpened = {
+  "surface_id": uint,
+  "title": tstr,
+  "app_id": tstr,
+  "width": uint,
+  "height": uint
+}
+
+PopupOpened = {
+  "surface_id": uint,
+  "parent_surface_id": uint,
+  "x": int,                   ; logical px relative to parent surface top-left
+  "y": int,
+  "width": uint,
+  "height": uint
+}
+
+CursorShape = {
+  "shape": tstr               ; "default", "pointer", "text", "ew-resize", "ns-resize", "nwse-resize", "nesw-resize", "move", "grab", "grabbing", "crosshair", "wait", "not-allowed", "none"
+}
+
+WindowMetadata = {
+  "surface_id": uint,
+  "title": tstr / null,
+  "app_id": tstr / null
+}
+
+WindowClosed = {
+  "surface_id": uint
+}
+
+FrameUpdate = {
+  "surface_id": uint,
+  "width": uint,              ; full surface pixel width
+  "height": uint,             ; full surface pixel height
+  "stride": uint,             ; bytes per row of the updated rect (rect_w * 4)
+  "scale": uint,              ; integer buffer scale (1, 2, ...)
+  "pixel_format": tstr,       ; "bgra8" or "bgrx8" (little-endian ARGB8888 / XRGB8888)
+  "rect_x": uint,             ; damage rect X in buffer pixels
+  "rect_y": uint,             ; damage rect Y in buffer pixels
+  "rect_w": uint,             ; damage rect width in buffer pixels
+  "rect_h": uint,             ; damage rect height in buffer pixels
+  "compression": tstr,        ; "lz4" (u32_le uncompressed_len || raw LZ4 block) or "raw"
+  "payload": bstr
+}
+
+SetStreamMode = {
+  "mode": tstr                ; "auto", "lz4", "h264", or "hevc"
+}
+
+VideoFrame = {
+  "surface_id": uint,
+  "width": uint,              ; encoded pixel width (even)
+  "height": uint,             ; encoded pixel height (even)
+  "scale": uint,              ; integer buffer scale (1, 2, ...)
+  "codec": tstr,              ; "h264" or "hevc" (Annex-B NAL units)
+  "encoder": tstr,            ; e.g. "h264_nvenc", "hevc_nvenc", "h264_vaapi", "hevc_vaapi", "libx264", "libx265"
+  "pts_ms": uint,             ; monotonic presentation timestamp in ms
+  "keyframe": bool,           ; true if access unit contains parameter sets + IDR
+  "payload": bstr             ; Annex-B H.264 / HEVC access unit bytes
+}
+
+SessionExited = {
+  "session_id": tstr,
+  "exit_code": int / null
+}
+
+DataError = {
+  "code": tstr,
+  "message": tstr
+}

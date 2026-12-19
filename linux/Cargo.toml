@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/maxgus-protocol",
+    "crates/maxgus-discovery",
+    "crates/maxgus-transport",
+    "crates/maxgus-wayland",
+    "crates/maxgus-daemon",
+    "crates/maxgus-tray",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+ciborium = "0.2"
+clap = { version = "4.5", features = ["derive"] }
+fuser = { version = "0.15", default-features = false }
+libc = "0.2"
+lz4_flex = "0.11"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rand = "0.9"
+rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = { version = "1.11", features = ["std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_bytes = "0.11"
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+time = "0.3"
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.13", features = ["v4"] }
+wayland-protocols = { version = "0.32", features = ["server", "staging", "unstable"] }
+wayland-server = "0.31"

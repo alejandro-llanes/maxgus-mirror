@@ -1,0 +1,23 @@
+[Unit]
+Description=Maxgus-mirror Remote Wayland Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=RUST_LOG=info
+Environment=MAXGUS_LISTEN=0.0.0.0:9443
+Environment=MAXGUS_SAN=localhost
+EnvironmentFile=-%h/.config/maxgus-mirror/daemon.env
+ExecStart=%h/.local/bin/maxgus-mirror-daemon serve --listen ${MAXGUS_LISTEN} --san ${MAXGUS_SAN}
+Restart=on-failure
+RestartSec=3
+
+# Preserve native session sockets (XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS, PipeWire)
+# Note: NoNewPrivileges is intentionally omitted so unprivileged FUSE3 shared-folder
+# mounts can invoke setuid `fusermount3`.
+
+[Install]
+# Use default.target rather than graphical-session.target so the daemon runs
+# cleanly on headless or lingering hosts (loginctl enable-linger <user>).
+WantedBy=default.target

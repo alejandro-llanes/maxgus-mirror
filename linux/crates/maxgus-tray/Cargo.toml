@@ -1,0 +1,18 @@
+[package]
+name = "maxgus-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "maxgus-mirror-tray"
+path = "src/main.rs"
+
+[dependencies]
+ksni = { version = "0.3", features = ["blocking"] }
+maxgus-discovery = { path = "../maxgus-discovery" }
+maxgus-transport = { path = "../maxgus-transport" }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
