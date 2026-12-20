@@ -158,14 +158,21 @@ public final class MetalSurfaceView: NSView {
 
     public override var acceptsFirstResponder: Bool { true }
 
+    /// Required so clicking inside `.nonactivatingPanel` popup menus/bubbles delivers
+    /// `mouseDown`/`mouseUp` immediately on the first click without deactivating the parent window.
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     public override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let existing = trackingArea {
             removeTrackingArea(existing)
         }
+        // Popup `NSPanel`s use `.nonactivatingPanel` and never become the key window, so they
+        // must track pointer hover via `.activeInActiveApp` rather than `.activeInKeyWindow`.
+        let activeOption: NSTrackingArea.Options = isPopupSurface ? .activeInActiveApp : .activeInKeyWindow
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            options: [.mouseEnteredAndExited, .mouseMoved, activeOption, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -374,7 +381,9 @@ public final class MetalSurfaceView: NSView {
     }
 
     public override func mouseDown(with event: NSEvent) {
-        window?.makeFirstResponder(self)
+        if !isPopupSurface {
+            window?.makeFirstResponder(self)
+        }
         emitPointerButton(event, pressed: true)
     }
     public override func mouseUp(with event: NSEvent) { emitPointerButton(event, pressed: false) }

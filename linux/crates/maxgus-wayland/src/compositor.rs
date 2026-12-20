@@ -220,6 +220,59 @@ struct CommittedSubsurface {
     pixels: Arc<Vec<u8>>,
 }
 
+#[derive(Clone, Default)]
+struct RegionState {
+    /// Ordered `(is_add, x, y, width, height)` rectangles from `wl_region.add`/`subtract`.
+    ops: Vec<(bool, i32, i32, i32, i32)>,
+}
+
+impl RegionState {
+    fn is_empty(&self) -> bool {
+        !self
+            .ops
+            .iter()
+            .any(|&(is_add, _, _, w, h)| is_add && w > 0 && h > 0)
+    }
+
+    fn contains(&self, px: f64, py: f64) -> bool {
+        let mut inside = false;
+        for &(is_add, x, y, w, h) in &self.ops {
+            if w <= 0 || h <= 0 {
+                continue;
+            }
+            let x0 = f64::from(x);
+            let y0 = f64::from(y);
+            if px >= x0 && px < x0 + f64::from(w) && py >= y0 && py < y0 + f64::from(h) {
+                inside = is_add;
+            }
+        }
+        inside
+    }
+}
+
+#[derive(Clone, Default)]
+enum InputRegion {
+    #[default]
+    Infinite,
+    Region(RegionState),
+}
+
+impl InputRegion {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Infinite => false,
+            Self::Region(r) => r.is_empty(),
+        }
+    }
+
+    fn contains(&self, px: f64, py: f64) -> bool {
+        match self {
+            Self::Infinite => true,
+            Self::Region(r) => r.contains(px, py),
+        }
+    }
+}
+
 struct SurfaceState {
     wl_surface: WlSurface,
     pending_buffer: Option<Option<WlBuffer>>,
@@ -231,6 +284,8 @@ struct SurfaceState {
     window_geometry: Option<(i32, i32, i32, i32)>,
     pending_viewport_dst: Option<Option<(u32, u32)>>,
     viewport_dst: Option<(u32, u32)>,
+    pending_input_region: Option<InputRegion>,
+    input_region: InputRegion,
     output_entered: bool,
     last_size: Option<(u32, u32)>,
     last_logical_size: Option<(u32, u32)>,
@@ -328,6 +383,7 @@ struct CompositorState {
     next_z_order: i64,
     pools: HashMap<u32, Arc<ShmPoolData>>,
     buffers: HashMap<u32, ShmBufferInfo>,
+    regions: HashMap<u32, RegionState>,
     surfaces: HashMap<u32, SurfaceState>,
     xdg_surface_to_surface_id: HashMap<u32, u32>,
     xdg_toplevel_to_surface_id: HashMap<u32, u32>,
@@ -648,6 +704,93 @@ impl CompositorState {
             .collect()
     }
 
+    /// Hit-tests `(root_x, root_y)` in `root_id`'s logical surface space against all
+    /// attached `wl_subsurface`s in top-to-bottom Wayland stacking order, respecting
+    /// `wl_surface.set_input_region` so Chromium/Edge `WaylandBubble` subsurfaces
+    /// (microphone/camera permission prompts, extensions, dropdowns) receive pointer
+    /// focus and clicks while pass-through GPU quad subsurfaces forward input to parent.
+    fn hit_test_pointer_surface(&self, root_id: u32, root_x: f64, root_y: f64) -> (u32, f64, f64) {
+        let mut candidates: Vec<(i64, u32, i32, i32)> = Vec::new();
+        for (&sid, s) in &self.surfaces {
+            if let Some(sub) = &s.subsurface
+                && !s.input_region.is_empty()
+                && let Some((anc, ox, oy)) = self.resolve_subsurface_root(sid)
+                && anc == root_id
+            {
+                candidates.push((sub.z_order, sid, ox, oy));
+            }
+        }
+        // Reverse Z-order: test topmost subsurface first.
+        candidates.sort_by_key(|&(z, sid, _, _)| (z, sid));
+
+        for (_, sid, ox, oy) in candidates.into_iter().rev() {
+            let Some(s) = self.surfaces.get(&sid) else {
+                continue;
+            };
+            let lx = root_x - f64::from(ox);
+            let ly = root_y - f64::from(oy);
+            if !s.input_region.contains(lx, ly) {
+                continue;
+            }
+
+            let within_bounds = if let Some((vw, vh)) = s.viewport_dst
+                && vw > 0
+                && vh > 0
+            {
+                lx >= 0.0 && ly >= 0.0 && lx < f64::from(vw) && ly < f64::from(vh)
+            } else if let Some(committed) = &s.subsurface_pixels
+                && (committed.width > 1 || committed.height > 1)
+            {
+                let (lw, lh) = if let Some((vw, vh)) = committed.viewport_dst
+                    && vw > 0
+                    && vh > 0
+                {
+                    (f64::from(vw), f64::from(vh))
+                } else {
+                    let sc = f64::from(committed.scale.max(1));
+                    (f64::from(committed.width) / sc, f64::from(committed.height) / sc)
+                };
+                lx >= 0.0 && ly >= 0.0 && lx < lw && ly < lh
+            } else if matches!(s.input_region, InputRegion::Region(_)) {
+                // Container subsurface (e.g. Chromium WaylandBubble) with an explicit non-empty
+                // input_region and a child GPU quad subsurface; `contains(lx, ly)` already matched.
+                true
+            } else {
+                // Container subsurface with default infinite input_region: hit only when the
+                // point falls inside one of its committed child subsurfaces.
+                self.surfaces.iter().any(|(&child_id, child)| {
+                    if let Some(csub) = &child.subsurface
+                        && csub.parent_surface_id == sid
+                        && let Some(committed) = &child.subsurface_pixels
+                        && (committed.width > 1 || committed.height > 1)
+                        && let Some((_, cox, coy)) = self.resolve_subsurface_root(child_id)
+                    {
+                        let clx = root_x - f64::from(cox);
+                        let cly = root_y - f64::from(coy);
+                        let (cw, ch) = if let Some((vw, vh)) = committed.viewport_dst
+                            && vw > 0
+                            && vh > 0
+                        {
+                            (f64::from(vw), f64::from(vh))
+                        } else {
+                            let sc = f64::from(committed.scale.max(1));
+                            (f64::from(committed.width) / sc, f64::from(committed.height) / sc)
+                        };
+                        clx >= 0.0 && cly >= 0.0 && clx < cw && cly < ch
+                    } else {
+                        false
+                    }
+                })
+            };
+
+            if within_bounds {
+                return (sid, lx, ly);
+            }
+        }
+
+        (root_id, root_x, root_y)
+    }
+
     fn handle_incoming_input(&mut self, msg: DataMessage) {
         match msg {
             DataMessage::ConfigureWindow(cfg) => {
@@ -726,13 +869,21 @@ impl CompositorState {
                 let raw_y = f64::from(motion.y_fixed) / 256.0;
                 let serial = self.next_serial();
                 self.pointers.retain(|p| p.is_alive());
-                if let Some(surface) = self.surfaces.get(&motion.surface_id) {
-                    let (ox, oy) = surface.pointer_offset();
-                    let x = raw_x + ox;
-                    let y = raw_y + oy;
-                    let wl_surface = surface.wl_surface.clone();
+                if let Some((root_x, root_y)) = self.surfaces.get(&motion.surface_id).map(|s| {
+                    let (ox, oy) = s.pointer_offset();
+                    (raw_x + ox, raw_y + oy)
+                }) {
+                    let (hit_sid, x, y) =
+                        self.hit_test_pointer_surface(motion.surface_id, root_x, root_y);
+                    let Some(wl_surface) = self
+                        .surfaces
+                        .get(&hit_sid)
+                        .map(|s| s.wl_surface.clone())
+                    else {
+                        return;
+                    };
                     let target_client_id = wl_surface.client().map(|c| c.id());
-                    let need_enter = self.pointer_entered_surface != Some(motion.surface_id);
+                    let need_enter = self.pointer_entered_surface != Some(hit_sid);
                     if need_enter
                         && let Some(prev_sid) = self.pointer_entered_surface
                         && let Some(prev_surface) = self.surfaces.get(&prev_sid)
@@ -760,14 +911,18 @@ impl CompositorState {
                             ptr.frame();
                         }
                     }
-                    self.pointer_entered_surface = Some(motion.surface_id);
+                    self.pointer_entered_surface = Some(hit_sid);
                 }
             }
             DataMessage::PointerLeave(leave) => {
                 let serial = self.next_serial();
                 self.pointers.retain(|p| p.is_alive());
-                if self.pointer_entered_surface == Some(leave.surface_id)
-                    && let Some(surface) = self.surfaces.get(&leave.surface_id)
+                if let Some(entered_sid) = self.pointer_entered_surface
+                    && (entered_sid == leave.surface_id
+                        || self
+                            .resolve_subsurface_root(entered_sid)
+                            .is_some_and(|(rid, _, _)| rid == leave.surface_id))
+                    && let Some(surface) = self.surfaces.get(&entered_sid)
                 {
                     let wl_surface = surface.wl_surface.clone();
                     let target_client_id = wl_surface.client().map(|c| c.id());
@@ -1087,6 +1242,9 @@ impl CompositorState {
         }
         if let Some(vp) = surface.pending_viewport_dst.take() {
             surface.viewport_dst = vp;
+        }
+        if let Some(ir) = surface.pending_input_region.take() {
+            surface.input_region = ir;
         }
 
         let viewport_dst = surface.viewport_dst;
@@ -1898,6 +2056,7 @@ pub fn spawn_wayland_compositor(
                 next_z_order: 1,
                 pools: HashMap::new(),
                 buffers: HashMap::new(),
+                regions: HashMap::new(),
                 surfaces: HashMap::new(),
                 xdg_surface_to_surface_id: HashMap::new(),
                 xdg_toplevel_to_surface_id: HashMap::new(),
@@ -2027,6 +2186,8 @@ impl Dispatch<WlCompositor, ()> for CompositorState {
                         window_geometry: None,
                         pending_viewport_dst: None,
                         viewport_dst: None,
+                        pending_input_region: None,
+                        input_region: InputRegion::Infinite,
                         output_entered: entered,
                         last_size: None,
                         last_logical_size: None,
@@ -2054,23 +2215,51 @@ impl Dispatch<WlCompositor, ()> for CompositorState {
                 );
             }
             wl_compositor::Request::CreateRegion { id } => {
-                data_init.init(id, ());
+                let region_id = state.alloc_id();
+                data_init.init(id, region_id);
+                state.regions.insert(region_id, RegionState::default());
             }
             _ => {}
         }
     }
 }
 
-impl Dispatch<WlRegion, ()> for CompositorState {
+impl Dispatch<WlRegion, u32> for CompositorState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &Client,
         _resource: &WlRegion,
-        _request: wl_region::Request,
-        _data: &(),
+        request: wl_region::Request,
+        &region_id: &u32,
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
+        match request {
+            wl_region::Request::Add {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if let Some(reg) = state.regions.get_mut(&region_id) {
+                    reg.ops.push((true, x, y, width, height));
+                }
+            }
+            wl_region::Request::Subtract {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if let Some(reg) = state.regions.get_mut(&region_id) {
+                    reg.ops.push((false, x, y, width, height));
+                }
+            }
+            wl_region::Request::Destroy => {
+                state.regions.remove(&region_id);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -2116,6 +2305,19 @@ impl Dispatch<WlSurface, u32> for CompositorState {
                 let cb = data_init.init(callback, ());
                 if let Some(s) = state.surfaces.get_mut(&surface_id) {
                     s.pending_callbacks.push(cb);
+                }
+            }
+            wl_surface::Request::SetInputRegion { region } => {
+                let next_region = match region {
+                    Some(wl_reg) => {
+                        let reg_id = *wl_reg.data::<u32>().unwrap_or(&0);
+                        let cloned = state.regions.get(&reg_id).cloned().unwrap_or_default();
+                        InputRegion::Region(cloned)
+                    }
+                    None => InputRegion::Infinite,
+                };
+                if let Some(s) = state.surfaces.get_mut(&surface_id) {
+                    s.pending_input_region = Some(next_region);
                 }
             }
             wl_surface::Request::SetBufferScale { scale } => {
@@ -3021,16 +3223,30 @@ impl Dispatch<XdgPopup, u32> for CompositorState {
                 let serial = state.next_serial();
                 resource.repositioned(token);
                 resource.configure(x, y, w, h);
+                let mut reposition_event = None;
                 if let Some(s) = state.surfaces.get_mut(&surface_id) {
                     if let Some(p) = &mut s.popup {
                         p.x = x;
                         p.y = y;
                         p.width = w.max(1) as u32;
                         p.height = h.max(1) as u32;
+                        if s.mapped {
+                            reposition_event = Some(PopupOpened {
+                                surface_id,
+                                parent_surface_id: p.parent_surface_id,
+                                x,
+                                y,
+                                width: p.width,
+                                height: p.height,
+                            });
+                        }
                     }
                     if let Some(xdg_surface) = &s.xdg_surface {
                         xdg_surface.configure(serial);
                     }
+                }
+                if let Some(ev) = reposition_event {
+                    state.send_event(DataMessage::PopupOpened(ev));
                 }
             }
             xdg_popup::Request::Destroy => {
@@ -3345,5 +3561,24 @@ mod tests {
         assert_eq!(&composited[0..4], &[255, 255, 255, 255]);
         // Bottom row shows the opaque dropdown subsurface
         assert_eq!(&composited[4 * 4..5 * 4], &[20, 30, 40, 255]);
+    }
+
+    #[test]
+    fn region_state_supports_add_subtract_and_empty_passthrough() {
+        let empty = RegionState::default();
+        assert!(empty.is_empty());
+        assert!(!empty.contains(10.0, 10.0));
+
+        let mut bubble = RegionState::default();
+        bubble.ops.push((true, 0, 0, 320, 240));
+        bubble.ops.push((false, 280, 0, 40, 40));
+        assert!(!bubble.is_empty());
+        assert!(bubble.contains(160.0, 180.0));
+        assert!(!bubble.contains(290.0, 10.0));
+        assert!(!bubble.contains(400.0, 100.0));
+
+        assert!(!InputRegion::Infinite.is_empty());
+        assert!(InputRegion::Infinite.contains(999.0, 999.0));
+        assert!(InputRegion::Region(empty).is_empty());
     }
 }

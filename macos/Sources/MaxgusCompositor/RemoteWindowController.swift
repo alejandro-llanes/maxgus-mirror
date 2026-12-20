@@ -256,8 +256,14 @@ public final class RemoteSessionWindowManager: NSObject, NSWindowDelegate {
         )
         panel.isReleasedWhenClosed = false
         panel.isOpaque = false
-        panel.backgroundColor = .clear
+        // Non-zero alpha prevents macOS WindowServer from treating a transparent Metal-backed
+        // borderless popup panel as click-through while remaining visually invisible.
+        panel.backgroundColor = NSColor(white: 0, alpha: 0.001)
         panel.hasShadow = true
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
+        panel.worksWhenModal = true
+        panel.ignoresMouseEvents = false
         panel.acceptsMouseMovedEvents = true
         panel.level = .popUpMenu
 
