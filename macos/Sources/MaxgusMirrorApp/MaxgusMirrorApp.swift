@@ -124,8 +124,12 @@ final class ServerController: Identifiable {
     private let client = QUICControlClient()
     private var iconLoaderTask: Task<Void, Never>?
     private var sessionTasks: [String: Task<Void, Never>] = [:]
+    private var proxyUpstreamTasks: [String: Task<Void, Never>] = [:]
+    private var proxySockets: [String: ProxySocketConnection] = [:]
     private var inputSenders: [String: QUICInputSender] = [:]
     private var windowManagers: [String: RemoteSessionWindowManager] = [:]
+    private var proxyApps: [String: NSRunningApplication] = [:]
+    private var proxyTerminationObserver: NSObjectProtocol?
 
     private var audioConnection: QUICAudioConnection?
     private var audioBridge = MacAudioBridge()
@@ -141,6 +145,20 @@ final class ServerController: Identifiable {
         self.profile = profile
         self.identityStore = identityStore
         refreshPairedState()
+
+        proxyTerminationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                return
+            }
+            let pid = app.processIdentifier
+            Task { @MainActor [weak self] in
+                self?.handleProxyTerminated(pid: pid)
+            }
+        }
     }
 
     var isConnected: Bool {
@@ -167,15 +185,48 @@ final class ServerController: Identifiable {
 
     func updateStreamMode(_ mode: String) {
         profile.streamMode = mode
+        for sender in inputSenders.values {
+            sender.enqueue(.setStreamMode(SetStreamMode(mode: mode)))
+        }
         for wm in windowManagers.values {
             wm.sendDataMessage?(.setStreamMode(SetStreamMode(mode: mode)))
         }
+        broadcastProxySettings()
     }
 
     func updateMapCommandToControl(_ enabled: Bool) {
         profile.mapCommandToControl = enabled
         for wm in windowManagers.values {
             wm.setMapCommandToControl(enabled)
+        }
+        broadcastProxySettings()
+    }
+
+    func updateClipboardSyncEnabled(_ enabled: Bool) {
+        profile.clipboardSyncEnabled = enabled
+        broadcastProxySettings()
+    }
+
+    private func broadcastProxySettings() {
+        DistributedNotificationCenter.default().postNotificationName(
+            MaxgusProxyIPC.settingsChangedNotification,
+            object: profile.host,
+            userInfo: [
+                "streamMode": profile.streamMode,
+                "mapCommandToControl": profile.mapCommandToControl,
+                "clipboardSyncEnabled": profile.clipboardSyncEnabled,
+            ],
+            deliverImmediately: true
+        )
+    }
+
+    private func handleProxyTerminated(pid: pid_t) {
+        let terminatedIDs = proxyApps.filter { $0.value.processIdentifier == pid }.map(\.key)
+        for sid in terminatedIDs {
+            proxyApps.removeValue(forKey: sid)
+            Task { @MainActor [weak self] in
+                await self?.killSession(sid)
+            }
         }
     }
 
@@ -544,6 +595,17 @@ final class ServerController: Identifiable {
     func launchApp(_ app: AppEntry) async {
         guard isConnected else { return }
         do {
+            // Upgrade icon to crisp 128px Retina resolution before building the per-app macOS shim
+            var appIcon = icons[app.id]
+            if app.iconName != nil && (appIcon?.size.width ?? 0) < 128 {
+                if let hiRes = try? await client.getAppIcon(appID: app.id, preferredSize: 128),
+                   let img = NSImage(data: hiRes.data) {
+                    appIcon = img
+                    icons[app.id] = img
+                }
+            }
+
+            // Launch remote Linux app over our existing authenticated QUIC + Dedicated Input UDP connections
             let backingScale = NSScreen.main?.backingScaleFactor ?? 2.0
             let fixedScale = WaylandScale.toFixed120(backingScale)
             let launched = try await client.launchApp(appID: app.id, scaleFactor: fixedScale)
@@ -556,8 +618,9 @@ final class ServerController: Identifiable {
                 try? await dataStream.send(.setStreamMode(SetStreamMode(mode: profile.streamMode)))
             }
 
+            let sid = launched.sessionID
             let session = ActiveAppSession(
-                id: launched.sessionID,
+                id: sid,
                 serverID: profile.id,
                 serverName: profile.name,
                 appName: app.name,
@@ -566,9 +629,108 @@ final class ServerController: Identifiable {
             )
             activeSessions.append(session)
 
+            // Preferred path: host the remote app's windows inside a cached runtime `.app` shim
+            // under ~/Library/Application Support/MaxgusMirror/AppShims/ relayed over a local Unix
+            // domain socket. Every Linux app gets its own macOS Dock icon, Cmd+Tab identity,
+            // Menu Bar name, and window titlebar icon with ZERO extra Local Network prompts.
+            if let proxyBinary = AppShimBuilder.locateProxyBinary() {
+                let socketServer = try ProxySocketServer()
+                do {
+                    let shimURL = try AppShimBuilder.prepareRuntimeShim(
+                        host: profile.host,
+                        appID: app.id,
+                        appName: app.name,
+                        icon: appIcon,
+                        proxyBinaryURL: proxyBinary
+                    )
+                    let openConfig = NSWorkspace.OpenConfiguration()
+                    openConfig.createsNewApplicationInstance = true
+                    openConfig.activates = true
+                    openConfig.arguments = [
+                        "--socket", socketServer.socketPath,
+                        "--session-id", sid,
+                        "--host", profile.host,
+                        "--port", String(profile.port),
+                        "--host-name", profile.name,
+                        "--app-id", app.id,
+                        "--app-name", app.name,
+                        "--stream-mode", profile.streamMode,
+                        "--clipboard", profile.clipboardSyncEnabled ? "1" : "0",
+                        "--cmd-to-ctrl", profile.mapCommandToControl ? "1" : "0",
+                    ]
+                    let runningApp = try await NSWorkspace.shared.openApplication(
+                        at: shimURL,
+                        configuration: openConfig
+                    )
+                    proxyApps[sid] = runningApp
+
+                    let proxyConn = try await socketServer.acceptClient(timeoutSeconds: 10.0)
+                    proxySockets[sid] = proxyConn
+
+                    let onProxyEnded: @MainActor @Sendable () -> Void = { [weak self] in
+                        Task { @MainActor [weak self] in
+                            await self?.killSession(sid)
+                        }
+                    }
+                    let onRemoteClipboardCB: @MainActor @Sendable (String, Data) -> Void = { [weak self] mime, data in
+                        guard let self, self.profile.clipboardSyncEnabled else { return }
+                        self.onRemoteClipboard?(mime, data)
+                    }
+
+                    // Downstream relay: QUIC dataStream raw frames -> local Unix socket -> MaxgusAppProxy
+                    sessionTasks[sid] = Task.detached(priority: .userInitiated) {
+                        defer {
+                            dataStream.close()
+                            proxyConn.close()
+                        }
+                        while !Task.isCancelled {
+                            do {
+                                let rawFrame = try await dataStream.receiveRawFrame()
+                                try proxyConn.sendRawFrame(rawFrame)
+                            } catch {
+                                break
+                            }
+                        }
+                        await onProxyEnded()
+                    }
+
+                    // Upstream relay: MaxgusAppProxy input/resize/close/clipboard -> Dedicated Input QUIC/UDP
+                    proxyUpstreamTasks[sid] = Task.detached(priority: .high) {
+                        defer {
+                            proxyConn.close()
+                        }
+                        while !Task.isCancelled {
+                            do {
+                                let msg = try proxyConn.readMessage()
+                                if case .clipboardUpdate(let cb) = msg {
+                                    await onRemoteClipboardCB(cb.mimeType, cb.data)
+                                } else if let inputSender {
+                                    inputSender.enqueue(msg)
+                                } else {
+                                    try await dataStream.send(msg)
+                                }
+                            } catch {
+                                break
+                            }
+                        }
+                        await onProxyEnded()
+                    }
+                    return
+                } catch {
+                    socketServer.close()
+                    dataStream.close()
+                    await killSession(sid)
+                    throw error
+                }
+            }
+
+            // Fallback path (e.g. dev `swift run` without MaxgusAppProxy built alongside)
             let wm = RemoteSessionWindowManager(
-                sessionID: launched.sessionID,
-                mapCommandToControl: profile.mapCommandToControl
+                sessionID: sid,
+                mapCommandToControl: profile.mapCommandToControl,
+                appName: app.name,
+                hostLabel: profile.name,
+                appIcon: appIcon
             )
             if let inputSender {
                 wm.sendDataMessage = { msg in
@@ -585,12 +747,11 @@ final class ServerController: Identifiable {
             }
             wm.onAllWindowsClosed = { [weak self] in
                 Task { @MainActor in
-                    await self?.killSession(launched.sessionID)
+                    await self?.killSession(sid)
                 }
             }
-            windowManagers[launched.sessionID] = wm
+            windowManagers[sid] = wm
 
-            let sid = launched.sessionID
             let onSessionEnded: @MainActor @Sendable () -> Void = { [weak self] in
                 self?.cleanupSessionUI(sid)
             }
@@ -652,17 +813,38 @@ final class ServerController: Identifiable {
         }
     }
 
+    func activateSession(_ sessionID: String) {
+        if let proxyApp = proxyApps[sessionID] {
+            proxyApp.activate(options: [.activateAllWindows])
+            return
+        }
+        if windowManagers[sessionID] != nil {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
     func killSession(_ sessionID: String) async {
-        _ = try? await client.killApp(sessionID: sessionID)
+        let hadSession = activeSessions.contains { $0.id == sessionID }
+            || proxyApps[sessionID] != nil
+            || proxySockets[sessionID] != nil
+            || windowManagers[sessionID] != nil
+            || sessionTasks[sessionID] != nil
+        guard hadSession else { return }
         cleanupSessionUI(sessionID)
+        _ = try? await client.killApp(sessionID: sessionID)
     }
 
     private func cleanupSessionUI(_ sessionID: String) {
         sessionTasks.removeValue(forKey: sessionID)?.cancel()
+        proxyUpstreamTasks.removeValue(forKey: sessionID)?.cancel()
+        proxySockets.removeValue(forKey: sessionID)?.close()
         inputSenders.removeValue(forKey: sessionID)?.close()
         if let wm = windowManagers.removeValue(forKey: sessionID) {
             wm.onAllWindowsClosed = nil
             wm.closeAll()
+        }
+        if let proxyApp = proxyApps.removeValue(forKey: sessionID) {
+            proxyApp.terminate()
         }
         activeSessions.removeAll { $0.id == sessionID }
     }
@@ -673,9 +855,19 @@ final class ServerController: Identifiable {
         stopAudio()
         stopCamera()
         stopSharedFolders()
+        DistributedNotificationCenter.default().postNotificationName(
+            MaxgusProxyIPC.disconnectHostNotification,
+            object: profile.host,
+            userInfo: nil,
+            deliverImmediately: true
+        )
         for sid in activeSessions.map(\.id) {
             cleanupSessionUI(sid)
         }
+        for proxyApp in proxyApps.values {
+            proxyApp.terminate()
+        }
+        proxyApps.removeAll()
         client.disconnect()
         connectionState = .disconnected
         hasDedicatedInputConnection = false
@@ -798,6 +990,15 @@ final class MultiServerWorkspaceModel {
         if controller.isConnected {
             clipboardBridge.syncCurrentClipboardNow()
         }
+    }
+
+    func activateSession(_ session: ActiveAppSession) {
+        guard let server = servers.first(where: { $0.id == session.serverID }) else { return }
+        server.activateSession(session.id)
+    }
+
+    func icon(for session: ActiveAppSession) -> NSImage? {
+        servers.first(where: { $0.id == session.serverID })?.icons[session.appID]
     }
 
     func killSession(_ session: ActiveAppSession) async {
@@ -944,9 +1145,13 @@ struct ServerSidebarView: View {
                     Section("Running Apps (\(workspace.allActiveSessions.count))") {
                         ForEach(workspace.allActiveSessions) { session in
                             HStack(spacing: 8) {
-                                Circle()
-                                    .fill(.green)
-                                    .frame(width: 7, height: 7)
+                                ZStack(alignment: .bottomTrailing) {
+                                    AppIconView(icon: workspace.icon(for: session), terminal: false, size: 20)
+                                    Circle()
+                                        .fill(.green)
+                                        .frame(width: 7, height: 7)
+                                        .offset(x: 2, y: 2)
+                                }
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(session.appName)
                                         .font(.callout.weight(.medium))
@@ -966,6 +1171,10 @@ struct ServerSidebarView: View {
                                 .help("Terminate \(session.appName)")
                             }
                             .padding(.vertical, 2)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                workspace.activateSession(session)
+                            }
                         }
                     }
                 }
@@ -1422,7 +1631,10 @@ struct ServerInspectorView: View {
                         .foregroundStyle(server.hasDedicatedInputConnection ? .blue : .secondary)
                 }
 
-                Toggle("Sync Clipboard (macOS ↔ Linux)", isOn: $server.profile.clipboardSyncEnabled)
+                Toggle("Sync Clipboard (macOS ↔ Linux)", isOn: Binding(
+                    get: { server.profile.clipboardSyncEnabled },
+                    set: { server.updateClipboardSyncEnabled($0) }
+                ))
                 Toggle("Map ⌘ to Ctrl for Shortcuts", isOn: Binding(
                     get: { server.profile.mapCommandToControl },
                     set: { server.updateMapCommandToControl($0) }

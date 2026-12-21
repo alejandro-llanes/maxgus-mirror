@@ -12,6 +12,7 @@ let package = Package(
         .library(name: "MaxgusTransport", targets: ["MaxgusTransport"]),
         .library(name: "MaxgusCompositor", targets: ["MaxgusCompositor"]),
         .executable(name: "MaxgusMirrorApp", targets: ["MaxgusMirrorApp"]),
+        .executable(name: "MaxgusAppProxy", targets: ["MaxgusAppProxy"]),
         .executable(name: "mxmcli", targets: ["mxmcli"]),
     ],
     targets: [
@@ -28,6 +29,14 @@ let package = Package(
         ),
         .executableTarget(
             name: "MaxgusMirrorApp",
+            dependencies: [
+                "MaxgusProtocol",
+                "MaxgusTransport",
+                "MaxgusCompositor",
+            ]
+        ),
+        .executableTarget(
+            name: "MaxgusAppProxy",
             dependencies: [
                 "MaxgusProtocol",
                 "MaxgusTransport",

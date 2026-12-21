@@ -26,7 +26,7 @@ for arg in "$@"; do
       cat <<EOF
 Usage: $(basename "$0") [--install] [--sign=<codesign-identity>] [--version=<semver>]
 
-Builds release MaxgusMirrorApp + mxmcli, creates macos/dist/Maxgus-mirror.app
+Builds release MaxgusMirrorApp + MaxgusAppProxy + mxmcli, creates macos/dist/Maxgus-mirror.app
 with Info.plist and AppIcon.icns, and signs the bundle.
   --install      Also install to /Applications/Maxgus-mirror.app and ~/.local/bin/mxmcli
   --sign=...     Override codesign identity (auto-detects Apple Development or ad-hoc '-')
@@ -41,7 +41,7 @@ EOF
   esac
 done
 
-echo "==> Building release binaries (MaxgusMirrorApp & mxmcli)..."
+echo "==> Building release binaries (MaxgusMirrorApp, MaxgusAppProxy & mxmcli)..."
 swift build -c release --package-path "${MACOS_DIR}"
 BIN_DIR="$(swift build -c release --package-path "${MACOS_DIR}" --show-bin-path)"
 
@@ -50,8 +50,12 @@ rm -rf "${APP_BUNDLE}"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 
 cp "${BIN_DIR}/MaxgusMirrorApp" "${APP_BUNDLE}/Contents/MacOS/MaxgusMirrorApp"
+cp "${BIN_DIR}/MaxgusAppProxy" "${APP_BUNDLE}/Contents/MacOS/MaxgusAppProxy"
 cp "${BIN_DIR}/mxmcli" "${APP_BUNDLE}/Contents/MacOS/mxmcli"
-chmod 0755 "${APP_BUNDLE}/Contents/MacOS/MaxgusMirrorApp" "${APP_BUNDLE}/Contents/MacOS/mxmcli"
+chmod 0755 \
+  "${APP_BUNDLE}/Contents/MacOS/MaxgusMirrorApp" \
+  "${APP_BUNDLE}/Contents/MacOS/MaxgusAppProxy" \
+  "${APP_BUNDLE}/Contents/MacOS/mxmcli"
 
 cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -214,6 +218,8 @@ EOF
 echo "==> Code-signing bundle with identity: ${SIGN_IDENTITY} (with camera & audio-input entitlements)"
 codesign --force --options runtime --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}/Contents/MacOS/mxmcli" 2>/dev/null \
   || codesign --force --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}/Contents/MacOS/mxmcli"
+codesign --force --options runtime --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}/Contents/MacOS/MaxgusAppProxy" 2>/dev/null \
+  || codesign --force --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}/Contents/MacOS/MaxgusAppProxy"
 codesign --force --options runtime --entitlements "${ENTITLEMENTS_PLIST}" --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}" 2>/dev/null \
   || codesign --force --entitlements "${ENTITLEMENTS_PLIST}" --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"
 codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"

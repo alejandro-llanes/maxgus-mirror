@@ -94,6 +94,10 @@ public final class QUICDataStream: @unchecked Sendable {
         return try DataPlaneCodec.decodeFrame(frame)
     }
 
+    public func receiveRawFrame() async throws -> Data {
+        try await QUICControlClient.readFrameBytes(on: connection)
+    }
+
     public func close() {
         connection.cancel()
     }

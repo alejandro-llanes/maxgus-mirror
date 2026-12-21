@@ -7,6 +7,10 @@ import MaxgusProtocol
 @MainActor
 public final class RemoteSessionWindowManager: NSObject, NSWindowDelegate {
     public let sessionID: String
+    public let appName: String
+    public let hostLabel: String
+    public let appIcon: NSImage?
+    public let representedBundleURL: URL?
     public var mapCommandToControl: Bool = true
     public var sendDataMessage: (@Sendable (DataMessage) -> Void)?
     public var onRemoteClipboard: ((DataClipboardUpdate) -> Void)?
@@ -23,9 +27,20 @@ public final class RemoteSessionWindowManager: NSObject, NSWindowDelegate {
     private var lastAppliedLogicalSize: [UInt32: CGSize] = [:]
     private var lastClampedConfigureSize: [UInt32: CGSize] = [:]
 
-    public init(sessionID: String, mapCommandToControl: Bool = true) {
+    public init(
+        sessionID: String,
+        mapCommandToControl: Bool = true,
+        appName: String = "",
+        hostLabel: String = "",
+        appIcon: NSImage? = nil,
+        representedBundleURL: URL? = nil
+    ) {
         self.sessionID = sessionID
         self.mapCommandToControl = mapCommandToControl
+        self.appName = appName
+        self.hostLabel = hostLabel
+        self.appIcon = appIcon
+        self.representedBundleURL = representedBundleURL
         super.init()
     }
 
@@ -74,7 +89,7 @@ public final class RemoteSessionWindowManager: NSObject, NSWindowDelegate {
             openPopup(popup)
         case .windowMetadata(let meta):
             if let title = meta.title, let window = windows[meta.surfaceID] {
-                window.title = title
+                applyTitleAndIcon(to: window, remoteTitle: title, fallbackAppID: meta.appID ?? "")
             }
         case .windowHints(let hints):
             applyWindowHints(hints)
@@ -175,10 +190,60 @@ public final class RemoteSessionWindowManager: NSObject, NSWindowDelegate {
         }
     }
 
+    private func applyTitleAndIcon(to window: NSWindow, remoteTitle: String, fallbackAppID: String) {
+        let trimmedRemote = remoteTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedApp = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let primaryTitle: String
+        if !trimmedRemote.isEmpty {
+            primaryTitle = trimmedRemote
+        } else if !trimmedApp.isEmpty {
+            primaryTitle = trimmedApp
+        } else if !fallbackAppID.isEmpty {
+            primaryTitle = fallbackAppID
+        } else {
+            primaryTitle = "Linux App"
+        }
+
+        window.title = primaryTitle
+        window.miniwindowTitle = primaryTitle
+
+        // Show subtle native context subtitle (e.g. "Microsoft Edge • fedora-kde") without
+        // duplicating the app name when the remote title already includes it.
+        var subtitleParts: [String] = []
+        if !trimmedApp.isEmpty
+            && primaryTitle.localizedCaseInsensitiveCompare(trimmedApp) != .orderedSame
+            && !primaryTitle.localizedCaseInsensitiveContains(trimmedApp) {
+            subtitleParts.append(trimmedApp)
+        }
+        if !hostLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            subtitleParts.append(hostLabel)
+        }
+        window.subtitle = subtitleParts.joined(separator: " • ")
+
+        if let appIcon {
+            window.miniwindowImage = appIcon
+            if window.representedURL == nil {
+                window.representedURL = representedBundleURL ?? Bundle.main.bundleURL
+            }
+            if let docBtn = window.standardWindowButton(.documentIconButton) {
+                let smallIcon = NSImage(size: NSSize(width: 16, height: 16))
+                smallIcon.lockFocus()
+                appIcon.draw(
+                    in: NSRect(x: 0, y: 0, width: 16, height: 16),
+                    from: .zero,
+                    operation: .sourceOver,
+                    fraction: 1.0
+                )
+                smallIcon.unlockFocus()
+                docBtn.image = smallIcon
+            }
+        }
+    }
+
     private func openWindow(_ opened: WindowOpened) {
         if let existing = windows[opened.surfaceID] {
             if !opened.title.isEmpty {
-                existing.title = opened.title
+                applyTitleAndIcon(to: existing, remoteTitle: opened.title, fallbackAppID: opened.appID)
             }
             existing.makeKeyAndOrderFront(nil)
             return
@@ -198,10 +263,10 @@ public final class RemoteSessionWindowManager: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = opened.title.isEmpty ? opened.appID : opened.title
         window.isReleasedWhenClosed = false
         window.acceptsMouseMovedEvents = true
         window.delegate = self
+        applyTitleAndIcon(to: window, remoteTitle: opened.title, fallbackAppID: opened.appID)
 
         let surfaceView = MetalSurfaceView(surfaceID: opened.surfaceID, frame: rect)
         surfaceView.mapCommandToControl = mapCommandToControl
