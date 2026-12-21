@@ -38,8 +38,8 @@ pub const MIME_MAXGUS_FILES_CHUNK: &str = "application/x-maxgus-files-chunk";
 pub const MIME_MAXGUS_STAGED_URIS: &str = "application/x-maxgus-staged-uris";
 
 pub const MAX_CLIPBOARD_BYTES: usize = 50 * 1024 * 1024;
-pub const INLINE_FILE_BUNDLE_MAX_BYTES: u64 = 4 * 1024 * 1024;
-pub const CLIPBOARD_CHUNK_SIZE: usize = 4 * 1024 * 1024;
+pub const INLINE_FILE_BUNDLE_MAX_BYTES: u64 = 512 * 1024;
+pub const CLIPBOARD_CHUNK_SIZE: usize = 512 * 1024;
 pub const MAX_STREAM_CLIPBOARD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 const BUNDLE_MAGIC: &[u8; 4] = b"MXMF";

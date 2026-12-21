@@ -42,9 +42,10 @@ public struct HostEndpointConfig: Sendable, Equatable {
         if !isMultiplexGroup {
             quicOptions.direction = .bidirectional
         }
-        quicOptions.initialMaxData = 32 * 1024 * 1024
-        quicOptions.initialMaxStreamDataBidirectionalLocal = 8 * 1024 * 1024
-        quicOptions.initialMaxStreamDataBidirectionalRemote = 8 * 1024 * 1024
+        quicOptions.idleTimeout = 300_000
+        quicOptions.initialMaxData = 64 * 1024 * 1024
+        quicOptions.initialMaxStreamDataBidirectionalLocal = 16 * 1024 * 1024
+        quicOptions.initialMaxStreamDataBidirectionalRemote = 16 * 1024 * 1024
         quicOptions.initialMaxStreamsBidirectional = 32
 
         let securityOptions = quicOptions.securityProtocolOptions

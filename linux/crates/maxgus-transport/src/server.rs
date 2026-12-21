@@ -1029,7 +1029,11 @@ async fn dispatch_control_message(
             })
         }
         ControlMessage::ClipboardUpdate(cb) => {
-            info!(mime = %cb.mime_type, bytes = cb.data.len(), "syncing macOS clipboard to Linux sessions");
+            if cb.mime_type == maxgus_wayland::clipboard::MIME_MAXGUS_FILES_CHUNK {
+                tracing::debug!(bytes = cb.data.len(), "receiving macOS clipboard file chunk");
+            } else {
+                info!(mime = %cb.mime_type, bytes = cb.data.len(), "syncing macOS clipboard to Linux sessions");
+            }
             sessions
                 .update_clipboard(
                     DataClipboardUpdate {

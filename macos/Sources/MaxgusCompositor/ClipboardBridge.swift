@@ -6,8 +6,8 @@ import Foundation
 public enum ClipboardFileBundle {
     public static let mimeType = "application/x-maxgus-files"
     public static let chunkMimeType = "application/x-maxgus-files-chunk"
-    public static let inlineMaxBytes: UInt64 = 4 * 1024 * 1024
-    public static let chunkSize: Int = 4 * 1024 * 1024
+    public static let inlineMaxBytes: UInt64 = 512 * 1024
+    public static let chunkSize: Int = 512 * 1024
     public static let maxStreamBytes: UInt64 = 2 * 1024 * 1024 * 1024
 
     fileprivate static let magic: [UInt8] = [0x4D, 0x58, 0x4D, 0x46] // "MXMF"
@@ -60,6 +60,7 @@ public enum ClipboardFileBundle {
         urls: [URL],
         maxTotalBytes: UInt64 = maxStreamBytes,
         chunkSize: Int = chunkSize,
+        onProgress: ((UInt64, UInt64) async -> Void)? = nil,
         emit: (String, Data) async throws -> Void
     ) async throws {
         guard !urls.isEmpty else { throw BundleError.empty }
@@ -105,6 +106,9 @@ public enum ClipboardFileBundle {
         // Streaming chunked path (MXMC v1)
         var transferID = UInt64.random(in: 1...UInt64.max)
         if transferID == 0 { transferID = 1 }
+
+        let totalPayloadBytes = plan.reduce(UInt64(0)) { $0 + $1.size }
+        var sentBytes: UInt64 = 0
 
         for (idx, entry) in plan.enumerated() {
             let isLastEntry = (idx + 1 == plan.count)
@@ -179,6 +183,10 @@ public enum ClipboardFileBundle {
                     data: slice
                 )
                 try await emit(chunkMimeType, chunk)
+                sentBytes += UInt64(slice.count)
+                if let onProgress, totalPayloadBytes > 0 {
+                    await onProgress(sentBytes, totalPayloadBytes)
+                }
             }
         }
     }
@@ -572,7 +580,7 @@ public final class ClipboardChunkAssembler {
     private var batchDir: URL?
     private var topLevelOrder: [String] = []
     private var topLevelSeen: Set<String> = []
-    private var totalWritten: UInt64 = 0
+    public private(set) var totalWritten: UInt64 = 0
 
     public init(rootDirectory: URL? = nil) {
         self.rootDirectory = rootDirectory
@@ -686,6 +694,7 @@ public final class ClipboardBridge {
 
     public var isEnabled: Bool = true
     public var onLocalClipboardChanged: (@MainActor (_ mimeType: String, _ data: Data) async -> Void)?
+    public var onTransferStatusChanged: (@MainActor @Sendable (_ status: String?) -> Void)?
 
     private var timer: Timer?
     private var lastSyncedChangeCount: Int
@@ -712,13 +721,16 @@ public final class ClipboardBridge {
         timer = nil
         streamTask?.cancel()
         streamTask = nil
+        onTransferStatusChanged?(nil)
     }
 
     /// Pushes the current macOS clipboard immediately (e.g., right after connecting).
-    public func syncCurrentClipboardNow() {
+    /// Caps automatic initial file uploads to 4 MiB so connecting to a remote server does not
+    /// unexpectedly saturate Wi-Fi with a stale multi-hundred-MB file from an earlier copy.
+    public func syncCurrentClipboardNow(maxInitialFileBytes: UInt64 = 4 * 1024 * 1024) {
         guard isEnabled else { return }
         lastSyncedChangeCount = NSPasteboard.general.changeCount
-        syncLocalPasteboard()
+        syncLocalPasteboard(maxFileBytes: maxInitialFileBytes)
     }
 
     /// Applies clipboard data copied inside a remote Linux Wayland app onto macOS `NSPasteboard`.
@@ -729,11 +741,16 @@ public final class ClipboardBridge {
         if mimeType == ClipboardFileBundle.chunkMimeType {
             if let stagedURLs = try? chunkAssembler.ingestChunk(data), !stagedURLs.isEmpty {
                 applyStagedFileURLs(stagedURLs, to: pb)
+                onTransferStatusChanged?(nil)
+            } else if chunkAssembler.totalWritten >= 1024 * 1024 {
+                let mb = Double(chunkAssembler.totalWritten) / (1024.0 * 1024.0)
+                onTransferStatusChanged?(String(format: "Clipboard ↓ %.0f MB", mb))
             }
             return
         }
 
         chunkAssembler.reset()
+        onTransferStatusChanged?(nil)
 
         if mimeType == ClipboardFileBundle.mimeType {
             guard let stagedURLs = try? ClipboardFileBundle.unpackAndStage(data),
@@ -767,10 +784,10 @@ public final class ClipboardBridge {
         let currentCount = NSPasteboard.general.changeCount
         guard currentCount != lastSyncedChangeCount else { return }
         lastSyncedChangeCount = currentCount
-        syncLocalPasteboard()
+        syncLocalPasteboard(maxFileBytes: ClipboardFileBundle.maxStreamBytes)
     }
 
-    private func syncLocalPasteboard() {
+    private func syncLocalPasteboard(maxFileBytes: UInt64) {
         let pb = NSPasteboard.general
 
         // 1. Check copied files/folders FIRST (Finder also attaches filename text as `.string`,
@@ -798,10 +815,34 @@ public final class ClipboardBridge {
                 guard let self, self.isEnabled, !Task.isCancelled else { return }
                 await self.onLocalClipboardChanged?(mime, payload)
             }
+            let reportStatus: @MainActor @Sendable (String?) -> Void = { [weak self] status in
+                self?.onTransferStatusChanged?(status)
+            }
             streamTask = Task.detached(priority: .userInitiated) {
-                try? await ClipboardFileBundle.stream(urls: fileURLs) { mime, payload in
-                    try Task.checkCancellation()
-                    await deliver(mime, payload)
+                defer {
+                    Task { @MainActor in
+                        reportStatus(nil)
+                    }
+                }
+                do {
+                    try await ClipboardFileBundle.stream(
+                        urls: fileURLs,
+                        maxTotalBytes: maxFileBytes,
+                        onProgress: { sent, total in
+                            guard total >= 1024 * 1024 else { return }
+                            let pct = min(100, Int((Double(sent) / Double(total)) * 100.0))
+                            let sentMB = Double(sent) / (1024.0 * 1024.0)
+                            let totalMB = Double(total) / (1024.0 * 1024.0)
+                            await reportStatus(String(format: "Clipboard ↑ %d%% (%.0f/%.0f MB)", pct, sentMB, totalMB))
+                        }
+                    ) { mime, payload in
+                        try Task.checkCancellation()
+                        await deliver(mime, payload)
+                    }
+                } catch is CancellationError {
+                    // Superseded by a newer copy
+                } catch {
+                    fputs("[maxgus-clipboard] file stream skipped: \(error.localizedDescription)\n", stderr)
                 }
             }
             return

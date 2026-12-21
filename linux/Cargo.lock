@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "maxgus-daemon"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -740,7 +740,7 @@ dependencies = [
 
 [[package]]
 name = "maxgus-discovery"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "maxgus-protocol",
  "serde",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "maxgus-protocol"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "ciborium",
  "serde",
@@ -759,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "maxgus-transport"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "fuser",
  "libc",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "maxgus-tray"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "ksni",
  "maxgus-discovery",
@@ -796,7 +796,7 @@ dependencies = [
 
 [[package]]
 name = "maxgus-wayland"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "lz4_flex",
  "maxgus-protocol",

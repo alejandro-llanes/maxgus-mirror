@@ -232,7 +232,12 @@ final class ServerController: Identifiable {
 
     func sendClipboardUpdate(mimeType: String, data: Data) async {
         guard isConnected, profile.clipboardSyncEnabled else { return }
-        try? await client.sendClipboardUpdate(mimeType: mimeType, data: data)
+        do {
+            try await client.sendClipboardUpdate(mimeType: mimeType, data: data)
+        } catch {
+            fputs("[maxgus-clipboard] send to \(profile.host) failed: \(error.localizedDescription)\n", stderr)
+            statusDetail = "Clipboard sync error: \(error.localizedDescription)"
+        }
     }
 
     func pairAndConnect(token: String, expectedServerSHA256: String?) async throws {
@@ -901,6 +906,7 @@ final class MultiServerWorkspaceModel {
 
     var audioDevices: [MacAudioDevice] = []
     var cameraDevices: [MacCameraDevice] = []
+    var clipboardTransferStatus: String?
 
     // Sheets
     var showAddServerSheet = false
@@ -919,10 +925,24 @@ final class MultiServerWorkspaceModel {
         refreshCameraDevices()
 
         clipboardBridge.isEnabled = true
+        clipboardBridge.onTransferStatusChanged = { [weak self] status in
+            self?.clipboardTransferStatus = status
+        }
         clipboardBridge.onLocalClipboardChanged = { [weak self] mimeType, data in
             guard let self else { return }
-            for server in self.servers where server.isConnected && server.profile.clipboardSyncEnabled {
-                await server.sendClipboardUpdate(mimeType: mimeType, data: data)
+            let targets = self.servers.filter { $0.isConnected && $0.profile.clipboardSyncEnabled }
+            guard !targets.isEmpty else { return }
+            if targets.count == 1 {
+                await targets[0].sendClipboardUpdate(mimeType: mimeType, data: data)
+            } else {
+                let tasks = targets.map { server in
+                    Task { @MainActor in
+                        await server.sendClipboardUpdate(mimeType: mimeType, data: data)
+                    }
+                }
+                for task in tasks {
+                    await task.value
+                }
             }
         }
         clipboardBridge.start()
@@ -1332,6 +1352,13 @@ struct ServerDetailView: View {
                                 icon: "folder.fill",
                                 text: "Shared Folders Live",
                                 tint: .mint
+                            )
+                        }
+                        if let cbStatus = workspace.clipboardTransferStatus {
+                            TelemetryBadge(
+                                icon: "doc.on.clipboard.fill",
+                                text: cbStatus,
+                                tint: .orange
                             )
                         }
                         Spacer()

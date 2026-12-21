@@ -80,11 +80,16 @@ impl ServerTransportConfig {
     /// Control Plane + dedicated Input + Video/Wayland Data Plane streams.
     pub fn quic_transport_config(&self) -> quinn::TransportConfig {
         let mut transport = quinn::TransportConfig::default();
+        // Generous 5-minute idle timeout + 10s keep-alive prevents spurious timeouts during
+        // multi-hundred-megabyte Wi-Fi file clipboard transfers.
+        if let Ok(timeout) = Duration::from_secs(300).try_into() {
+            transport.max_idle_timeout(Some(timeout));
+        }
         transport.keep_alive_interval(Some(Duration::from_secs(10)));
-        // Generous flow-control windows so 60fps H.264/HEVC & LZ4 bursts never stall on LAN UDP.
-        transport.receive_window((32u32 * 1024 * 1024).into());
-        transport.stream_receive_window((8u32 * 1024 * 1024).into());
-        transport.send_window(16 * 1024 * 1024);
+        // Generous flow-control windows so 60fps H.264/HEVC, LZ4, and chunked file transfers never stall on Wi-Fi/LAN.
+        transport.receive_window((64u32 * 1024 * 1024).into());
+        transport.stream_receive_window((16u32 * 1024 * 1024).into());
+        transport.send_window(32 * 1024 * 1024);
         // BBR congestion control prevents Cubic-style throughput collapse on Wi-Fi/LAN jitter
         // while keeping queuing latency near minimum RTT.
         transport.congestion_controller_factory(std::sync::Arc::new(
