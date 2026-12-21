@@ -67,13 +67,14 @@ use wayland_server::{
     Resource, WEnum,
 };
 
+use crate::clipboard::{
+    MAX_CLIPBOARD_BYTES, MIME_MAXGUS_FILES, pack_paths, parse_file_uris, unpack_and_stage,
+};
 use crate::compress_shm_delta;
 use crate::keymap::create_keymap_fd;
 use crate::video::{
     SurfaceVideoEncoder, VideoCodec, compute_video_dimensions, downsample_bgra_2x,
 };
-
-const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamMode {
@@ -368,9 +369,65 @@ fn visible_rect_for_geometry(
 }
 
 #[derive(Clone)]
-struct ClipboardEntry {
-    mime_type: String,
-    data: Arc<Vec<u8>>,
+enum ClipboardEntry {
+    Raw {
+        mime_type: String,
+        data: Arc<Vec<u8>>,
+    },
+    Files {
+        uri_list: Arc<Vec<u8>>,
+        gnome_copied: Arc<Vec<u8>>,
+        plain_paths: Arc<Vec<u8>>,
+    },
+}
+
+impl ClipboardEntry {
+    fn from_update(cb: DataClipboardUpdate) -> Option<Self> {
+        if cb.mime_type == MIME_MAXGUS_FILES {
+            match unpack_and_stage(&cb.data) {
+                Ok(staged) => {
+                    info!(
+                        count = staged.top_level_paths.len(),
+                        bytes = cb.data.len(),
+                        "staged remote clipboard files on Linux"
+                    );
+                    Some(Self::Files {
+                        uri_list: Arc::new(staged.uri_list),
+                        gnome_copied: Arc::new(staged.gnome_copied),
+                        plain_paths: Arc::new(staged.plain_paths),
+                    })
+                }
+                Err(err) => {
+                    warn!(%err, "failed to stage remote clipboard file bundle");
+                    None
+                }
+            }
+        } else {
+            Some(Self::Raw {
+                mime_type: cb.mime_type,
+                data: Arc::new(cb.data),
+            })
+        }
+    }
+
+    fn payload_for_mime(&self, requested_mime: &str) -> Arc<Vec<u8>> {
+        match self {
+            Self::Raw { data, .. } => Arc::clone(data),
+            Self::Files {
+                uri_list,
+                gnome_copied,
+                plain_paths,
+            } => {
+                if requested_mime == "x-special/gnome-copied-files" {
+                    Arc::clone(gnome_copied)
+                } else if requested_mime == "text/uri-list" {
+                    Arc::clone(uri_list)
+                } else {
+                    Arc::clone(plain_paths)
+                }
+            }
+        }
+    }
 }
 
 struct CompositorState {
@@ -628,14 +685,24 @@ impl CompositorState {
             self.data_offers.insert(offer_id, entry.clone());
             dev.data_offer(&offer);
 
-            if entry.mime_type.starts_with("text/plain") {
-                offer.offer("text/plain;charset=utf-8".to_string());
-                offer.offer("text/plain".to_string());
-                offer.offer("UTF8_STRING".to_string());
-                offer.offer("STRING".to_string());
-                offer.offer("TEXT".to_string());
-            } else {
-                offer.offer(entry.mime_type.clone());
+            match &entry {
+                ClipboardEntry::Files { .. } => {
+                    offer.offer("text/uri-list".to_string());
+                    offer.offer("x-special/gnome-copied-files".to_string());
+                    offer.offer("text/plain;charset=utf-8".to_string());
+                    offer.offer("text/plain".to_string());
+                    offer.offer("UTF8_STRING".to_string());
+                }
+                ClipboardEntry::Raw { mime_type, .. } if mime_type.starts_with("text/plain") => {
+                    offer.offer("text/plain;charset=utf-8".to_string());
+                    offer.offer("text/plain".to_string());
+                    offer.offer("UTF8_STRING".to_string());
+                    offer.offer("STRING".to_string());
+                    offer.offer("TEXT".to_string());
+                }
+                ClipboardEntry::Raw { mime_type, .. } => {
+                    offer.offer(mime_type.clone());
+                }
             }
 
             dev.selection(Some(&offer));
@@ -1084,12 +1151,11 @@ impl CompositorState {
                 }
             }
             DataMessage::ClipboardUpdate(cb) => {
-                debug!(mime = %cb.mime_type, bytes = cb.data.len(), "updating Wayland clipboard from macOS");
-                self.remote_clipboard = Some(ClipboardEntry {
-                    mime_type: cb.mime_type,
-                    data: Arc::new(cb.data),
-                });
-                self.push_clipboard_offer_to_devices();
+                debug!(mime = %cb.mime_type, bytes = cb.data.len(), "updating Wayland clipboard from remote");
+                if let Some(entry) = ClipboardEntry::from_update(cb) {
+                    self.remote_clipboard = Some(entry);
+                    self.push_clipboard_offer_to_devices();
+                }
             }
             _ => {}
         }
@@ -1711,6 +1777,8 @@ impl CompositorState {
 
 fn pick_preferred_mime(offered: &[String]) -> Option<(String, String)> {
     let priorities = [
+        ("text/uri-list", "text/uri-list"),
+        ("x-special/gnome-copied-files", "x-special/gnome-copied-files"),
         ("text/plain;charset=utf-8", "text/plain;charset=utf-8"),
         ("text/plain", "text/plain;charset=utf-8"),
         ("UTF8_STRING", "text/plain;charset=utf-8"),
@@ -2085,10 +2153,7 @@ pub fn spawn_wayland_compositor(
                 data_devices: Vec::new(),
                 data_sources: HashMap::new(),
                 data_offers: HashMap::new(),
-                remote_clipboard: initial_clipboard.map(|cb| ClipboardEntry {
-                    mime_type: cb.mime_type,
-                    data: Arc::new(cb.data),
-                }),
+                remote_clipboard: initial_clipboard.and_then(ClipboardEntry::from_update),
                 pointer_entered_surface: None,
                 keyboard_entered_surface: None,
                 stream_mode: StreamMode::Auto,
@@ -2861,6 +2926,10 @@ impl Dispatch<WlDataDevice, ()> for CompositorState {
             ..
         } = request
         {
+            // Local Wayland app now owns the freshest selection; clear stale remote offer so
+            // refocusing this window will not overwrite the user's new copy.
+            state.remote_clipboard = None;
+
             let source_id = *source.data::<u32>().unwrap_or(&0);
             let offered = state
                 .data_sources
@@ -2884,11 +2953,44 @@ impl Dispatch<WlDataDevice, ()> for CompositorState {
                         && !buf.is_empty()
                         && buf.len() <= MAX_CLIPBOARD_BYTES
                     {
-                        debug!(mime = %normalized_mime, bytes = buf.len(), "relaying Linux clipboard -> macOS");
+                        let (out_mime, out_data) = if normalized_mime == "text/uri-list"
+                            || normalized_mime == "x-special/gnome-copied-files"
+                        {
+                            let is_gnome = normalized_mime == "x-special/gnome-copied-files";
+                            if let Some(paths) = parse_file_uris(&buf, is_gnome) {
+                                match pack_paths(&paths, MAX_CLIPBOARD_BYTES) {
+                                    Ok(bundle) => {
+                                        info!(
+                                            files = paths.len(),
+                                            bytes = bundle.len(),
+                                            "relaying Linux clipboard files -> macOS"
+                                        );
+                                        (MIME_MAXGUS_FILES.to_string(), bundle)
+                                    }
+                                    Err(err) => {
+                                        warn!(%err, "cannot pack Linux clipboard files; falling back to plain path text");
+                                        let fallback = paths
+                                            .iter()
+                                            .map(|p| p.to_string_lossy().into_owned())
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                            .into_bytes();
+                                        ("text/plain;charset=utf-8".to_string(), fallback)
+                                    }
+                                }
+                            } else {
+                                // Non-file URI (e.g. https:// link copied in a browser): relay as text
+                                ("text/plain;charset=utf-8".to_string(), buf)
+                            }
+                        } else {
+                            (normalized_mime, buf)
+                        };
+
+                        debug!(mime = %out_mime, bytes = out_data.len(), "relaying Linux clipboard -> macOS");
                         let _ = outgoing.blocking_send(DataMessage::ClipboardUpdate(
                             DataClipboardUpdate {
-                                mime_type: normalized_mime,
-                                data: buf,
+                                mime_type: out_mime,
+                                data: out_data,
                             },
                         ));
                     }
@@ -2909,11 +3011,12 @@ impl Dispatch<WlDataOffer, u32> for CompositorState {
         _data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
-            wl_data_offer::Request::Receive { fd, .. } => {
+            wl_data_offer::Request::Receive { mime_type, fd } => {
                 if let Some(entry) = state.data_offers.get(&offer_id).cloned() {
+                    let payload = entry.payload_for_mime(&mime_type);
                     std::thread::spawn(move || {
                         let mut file = File::from(fd);
-                        let _ = file.write_all(&entry.data);
+                        let _ = file.write_all(&payload);
                     });
                 }
             }

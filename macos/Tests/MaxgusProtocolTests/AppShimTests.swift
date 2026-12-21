@@ -124,4 +124,45 @@ struct AppShimTests {
         let gotUp = try accepted.readMessage()
         #expect(gotUp == upstream)
     }
+
+    @Test("ClipboardFileBundle packs and unpacks files and directories matching Rust MXMF v1 format")
+    func clipboardFileBundleRoundtrip() throws {
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory
+            .appendingPathComponent("maxgus-cb-test-\(UUID().uuidString)", isDirectory: true)
+        let srcDir = tmpRoot.appendingPathComponent("src", isDirectory: true)
+        let subDir = srcDir.appendingPathComponent("Project Files", isDirectory: true)
+        let dstDir = tmpRoot.appendingPathComponent("dst", isDirectory: true)
+        try fm.createDirectory(at: subDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        let fileA = srcDir.appendingPathComponent("résumé (1).txt")
+        let fileB = subDir.appendingPathComponent("notes.md")
+        try Data("hello from macOS".utf8).write(to: fileA)
+        try Data("# Shared Notes".utf8).write(to: fileB)
+
+        let packed = try ClipboardFileBundle.pack(urls: [fileA, subDir], maxTotalBytes: 1024 * 1024)
+        // Verify exact MXMF v1 header layout (4-byte magic + 1-byte version + 4-byte BE count)
+        #expect(String(data: packed.subdata(in: 0..<4), encoding: .ascii) == "MXMF")
+        #expect(packed[4] == 1)
+
+        let staged = try ClipboardFileBundle.unpack(packed, into: dstDir)
+        #expect(staged.count == 2)
+        #expect(staged.map(\.lastPathComponent) == ["résumé (1).txt", "Project Files"])
+        #expect(try Data(contentsOf: dstDir.appendingPathComponent("résumé (1).txt")) == Data("hello from macOS".utf8))
+        #expect(try Data(contentsOf: dstDir.appendingPathComponent("Project Files/notes.md")) == Data("# Shared Notes".utf8))
+
+        // Verify path traversal is strictly rejected
+        var bad = Data([0x4D, 0x58, 0x4D, 0x46, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00])
+        let evilPath = Data("../escape.txt".utf8)
+        bad.append(contentsOf: [UInt8(evilPath.count >> 8), UInt8(evilPath.count & 0xFF)])
+        bad.append(evilPath)
+        bad.append(contentsOf: [0x00, 0x00, 0x01, 0xA4]) // 0o644
+        bad.append(contentsOf: [0, 0, 0, 0, 0, 0, 0, 4])
+        bad.append(Data("evil".utf8))
+        #expect(throws: Error.self) {
+            _ = try ClipboardFileBundle.unpack(bad, into: dstDir)
+        }
+    }
 }

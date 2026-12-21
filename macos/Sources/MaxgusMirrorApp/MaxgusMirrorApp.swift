@@ -677,7 +677,10 @@ final class ServerController: Identifiable {
                         self.onRemoteClipboard?(mime, data)
                     }
 
-                    // Downstream relay: QUIC dataStream raw frames -> local Unix socket -> MaxgusAppProxy
+                    // Downstream relay: QUIC dataStream raw frames -> local Unix socket -> MaxgusAppProxy.
+                    // Intercept `clipboard_update` frames directly here so multi-megabyte file bundles
+                    // apply to NSPasteboard immediately without bouncing through the proxy process.
+                    let clipboardCBORPrefix = Data([0xA1, 0x70]) + Data("clipboard_update".utf8)
                     sessionTasks[sid] = Task.detached(priority: .userInitiated) {
                         defer {
                             dataStream.close()
@@ -686,6 +689,12 @@ final class ServerController: Identifiable {
                         while !Task.isCancelled {
                             do {
                                 let rawFrame = try await dataStream.receiveRawFrame()
+                                if rawFrame.count >= 4 + clipboardCBORPrefix.count,
+                                   rawFrame[4..<(4 + clipboardCBORPrefix.count)] == clipboardCBORPrefix,
+                                   case .clipboardUpdate(let cb) = try? DataPlaneCodec.decodeFrame(rawFrame) {
+                                    await onRemoteClipboardCB(cb.mimeType, cb.data)
+                                    continue
+                                }
                                 try proxyConn.sendRawFrame(rawFrame)
                             } catch {
                                 break

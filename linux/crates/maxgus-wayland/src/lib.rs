@@ -2,6 +2,7 @@
 
 pub mod audio;
 pub mod camera;
+pub mod clipboard;
 pub mod compositor;
 pub mod keymap;
 pub mod session;
