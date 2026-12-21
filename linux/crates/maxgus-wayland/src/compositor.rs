@@ -871,7 +871,24 @@ impl CompositorState {
                 self.pointers.retain(|p| p.is_alive());
                 if let Some((root_x, root_y)) = self.surfaces.get(&motion.surface_id).map(|s| {
                     let (ox, oy) = s.pointer_offset();
-                    (raw_x + ox, raw_y + oy)
+                    let (scaled_x, scaled_y) = if let (Some((cw, ch)), Some((lw, lh))) =
+                        (s.last_size, s.last_logical_size)
+                        && cw > 0
+                        && ch > 0
+                        && lw > 0
+                        && lh > 0
+                    {
+                        let eff = f64::from(s.effective_scale.max(1));
+                        let client_w = f64::from(cw) / eff;
+                        let client_h = f64::from(ch) / eff;
+                        (
+                            raw_x * (f64::from(lw) / client_w),
+                            raw_y * (f64::from(lh) / client_h),
+                        )
+                    } else {
+                        (raw_x, raw_y)
+                    };
+                    (scaled_x + ox, scaled_y + oy)
                 }) {
                     let (hit_sid, x, y) =
                         self.hit_test_pointer_surface(motion.surface_id, root_x, root_y);

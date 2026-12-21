@@ -25,6 +25,8 @@ public final class MetalSurfaceView: NSView {
     private var texture: MTLTexture?
     private var textureWidth: Int = 0
     private var textureHeight: Int = 0
+    private var remoteLogicalWidth: Double = 0
+    private var remoteLogicalHeight: Double = 0
     private var lastPixelFormat: String = "bgra8"
     private var trackingArea: NSTrackingArea?
     private var currentCursor: NSCursor = .arrow
@@ -255,6 +257,9 @@ public final class MetalSurfaceView: NSView {
         }
 
         guard let texture else { return }
+        let effScale = Double(max(1, update.scale))
+        remoteLogicalWidth = Double(w) / effScale
+        remoteLogicalHeight = Double(h) / effScale
         lastPixelFormat = update.pixelFormat
 
         rawPixels.withUnsafeBytes { rawBuf in
@@ -280,12 +285,12 @@ public final class MetalSurfaceView: NSView {
         ) else {
             return
         }
-        applyDecodedPixelBuffer(pixelBuffer)
+        applyDecodedPixelBuffer(pixelBuffer, scale: videoFrame.scale)
     }
 
     /// Presents an already-decoded `IOSurface`-backed `CVPixelBuffer` zero-copy into Metal
     /// (called on `MainActor` after off-main-thread `VideoToolbox` decoding).
-    public func applyDecodedPixelBuffer(_ pixelBuffer: CVPixelBuffer) {
+    public func applyDecodedPixelBuffer(_ pixelBuffer: CVPixelBuffer, scale: UInt32 = 1) {
         guard let textureCache else { return }
 
         let w = CVPixelBufferGetWidth(pixelBuffer)
@@ -312,6 +317,9 @@ public final class MetalSurfaceView: NSView {
         texture = mtlTex
         textureWidth = w
         textureHeight = h
+        let effScale = Double(max(1, scale))
+        remoteLogicalWidth = Double(w) / effScale
+        remoteLogicalHeight = Double(h) / effScale
         lastPixelFormat = "bgrx8"
         renderCurrentTexture()
     }
@@ -350,10 +358,41 @@ public final class MetalSurfaceView: NSView {
         UInt32(truncatingIfNeeded: UInt64(event.timestamp * 1000.0))
     }
 
+    /// Maps an AppKit view-local point (origin bottom-left) to the exact Wayland surface
+    /// logical coordinates (origin top-left) rendered at that pixel by the Metal fullscreen quad.
+    /// When the macOS window is clamped or resized relative to the remote surface buffer,
+    /// normalizing through `viewBounds` prevents vertical/horizontal pointer drift.
+    public nonisolated static func mapPointToWayland(
+        localPoint: CGPoint,
+        viewBounds: CGRect,
+        remoteLogicalSize: CGSize
+    ) -> (x: Double, y: Double) {
+        let bw = Double(viewBounds.width)
+        let bh = Double(viewBounds.height)
+        guard bw > 0, bh > 0 else { return (0, 0) }
+        let normX = max(0.0, min(1.0, Double(localPoint.x - viewBounds.minX) / bw))
+        let normY = max(0.0, min(1.0, Double(viewBounds.maxY - localPoint.y) / bh))
+        let targetW = remoteLogicalSize.width > 0 ? Double(remoteLogicalSize.width) : bw
+        let targetH = remoteLogicalSize.height > 0 ? Double(remoteLogicalSize.height) : bh
+        return (normX * targetW, normY * targetH)
+    }
+
     private func emitPointerMotion(_ event: NSEvent) {
-        let local = convert(event.locationInWindow, from: nil)
-        let waylandX = max(0, min(bounds.width, local.x))
-        let waylandY = max(0, min(bounds.height, bounds.height - local.y))
+        let pointInWindow: NSPoint
+        if event.window === self.window {
+            pointInWindow = event.locationInWindow
+        } else if let win = self.window {
+            let screenPt = event.window?.convertPoint(toScreen: event.locationInWindow) ?? NSEvent.mouseLocation
+            pointInWindow = win.convertPoint(fromScreen: screenPt)
+        } else {
+            pointInWindow = event.locationInWindow
+        }
+        let local = convert(pointInWindow, from: nil)
+        let (waylandX, waylandY) = Self.mapPointToWayland(
+            localPoint: local,
+            viewBounds: bounds,
+            remoteLogicalSize: CGSize(width: remoteLogicalWidth, height: remoteLogicalHeight)
+        )
         onInputEvent?(.pointerMotion(PointerMotion(
             surfaceID: surfaceID,
             xFixed: Int32((waylandX * 256.0).rounded()),

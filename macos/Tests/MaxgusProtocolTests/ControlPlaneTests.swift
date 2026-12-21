@@ -237,4 +237,26 @@ struct ControlPlaneTests {
         let recorded = await log.order
         #expect(recorded == ["high", "normal"])
     }
+
+    @Test("Pointer coordinate mapping stays accurate when macOS window height is clamped")
+    func pointerMappingHandlesClampedHeight() {
+        // 1:1 window: bottom-left AppKit (100, 200) in 1000x800 -> top-left Wayland (100, 600)
+        let exact = MetalSurfaceView.mapPointToWayland(
+            localPoint: CGPoint(x: 100, y: 200),
+            viewBounds: CGRect(x: 0, y: 0, width: 1000, height: 800),
+            remoteLogicalSize: CGSize(width: 1000, height: 800)
+        )
+        #expect(abs(exact.x - 100.0) < 0.01)
+        #expect(abs(exact.y - 600.0) < 0.01)
+
+        // Clamped window: remote 1200x900 squished into macOS 1200x750
+        // Clicking visually 80% down (AppKit y = 150 -> 600pt from top) must map to 0.8 * 900 = 720, not 600!
+        let clamped = MetalSurfaceView.mapPointToWayland(
+            localPoint: CGPoint(x: 600, y: 150),
+            viewBounds: CGRect(x: 0, y: 0, width: 1200, height: 750),
+            remoteLogicalSize: CGSize(width: 1200, height: 900)
+        )
+        #expect(abs(clamped.x - 600.0) < 0.01)
+        #expect(abs(clamped.y - 720.0) < 0.01)
+    }
 }

@@ -21,6 +21,7 @@ public final class RemoteSessionWindowManager: NSObject, NSWindowDelegate {
     private var programmaticResizingSurfaces: Set<UInt32> = []
     private var lastUserResizeAt: [UInt32: Date] = [:]
     private var lastAppliedLogicalSize: [UInt32: CGSize] = [:]
+    private var lastClampedConfigureSize: [UInt32: CGSize] = [:]
 
     public init(sessionID: String, mapCommandToControl: Bool = true) {
         self.sessionID = sessionID
@@ -62,7 +63,7 @@ public final class RemoteSessionWindowManager: NSObject, NSWindowDelegate {
             logicalWidth: logicalW,
             logicalHeight: logicalH
         )
-        view.applyDecodedPixelBuffer(pixelBuffer)
+        view.applyDecodedPixelBuffer(pixelBuffer, scale: vf.scale)
     }
 
     public func handle(_ message: DataMessage) {
@@ -134,15 +135,27 @@ public final class RemoteSessionWindowManager: NSObject, NSWindowDelegate {
         let clampedW = min(CGFloat(logicalWidth), maxVisible?.width ?? CGFloat(logicalWidth))
         let clampedH = min(CGFloat(logicalHeight), max(120, (maxVisible?.height ?? CGFloat(logicalHeight)) - 32))
         let newSize = CGSize(width: clampedW.rounded(), height: clampedH.rounded())
+        let wasClamped = clampedW < CGFloat(logicalWidth) - 4 || clampedH < CGFloat(logicalHeight) - 4
 
-        guard lastAppliedLogicalSize[surfaceID] != newSize else { return }
-        lastAppliedLogicalSize[surfaceID] = newSize
+        if lastAppliedLogicalSize[surfaceID] != newSize {
+            lastAppliedLogicalSize[surfaceID] = newSize
 
-        let current = window.contentLayoutRect.size
-        if abs(current.width - newSize.width) > 2 || abs(current.height - newSize.height) > 2 {
-            programmaticResizingSurfaces.insert(surfaceID)
-            window.setContentSize(newSize)
-            programmaticResizingSurfaces.remove(surfaceID)
+            let current = window.contentLayoutRect.size
+            if abs(current.width - newSize.width) > 2 || abs(current.height - newSize.height) > 2 {
+                programmaticResizingSurfaces.insert(surfaceID)
+                window.setContentSize(newSize)
+                programmaticResizingSurfaces.remove(surfaceID)
+            }
+        }
+
+        // If the remote app rendered taller/wider than the macOS visible screen, request it
+        // to fit once per clamped dimension so pixels stay 1:1 without vertical squishing.
+        if wasClamped && lastClampedConfigureSize[surfaceID] != newSize {
+            lastClampedConfigureSize[surfaceID] = newSize
+            lastUserResizeAt[surfaceID] = Date()
+            sendConfigureForCurrentSize(window: window, surfaceID: surfaceID)
+        } else if !wasClamped {
+            lastClampedConfigureSize.removeValue(forKey: surfaceID)
         }
     }
 
@@ -299,6 +312,7 @@ public final class RemoteSessionWindowManager: NSObject, NSWindowDelegate {
         programmaticResizingSurfaces.remove(surfaceID)
         lastUserResizeAt.removeValue(forKey: surfaceID)
         lastAppliedLogicalSize.removeValue(forKey: surfaceID)
+        lastClampedConfigureSize.removeValue(forKey: surfaceID)
         views.removeValue(forKey: surfaceID)
         let parentID = popupParents.removeValue(forKey: surfaceID)
         if let window = windows.removeValue(forKey: surfaceID) {
@@ -323,6 +337,7 @@ public final class RemoteSessionWindowManager: NSObject, NSWindowDelegate {
         programmaticResizingSurfaces.removeAll()
         lastUserResizeAt.removeAll()
         lastAppliedLogicalSize.removeAll()
+        lastClampedConfigureSize.removeAll()
         for (sid, pid) in popupParents {
             if let child = windows[sid], let parent = windows[pid] {
                 parent.removeChildWindow(child)
