@@ -66,13 +66,10 @@ pub fn parse_file_uris(raw: &[u8], is_gnome_copied: bool) -> Option<Vec<PathBuf>
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let rest = if let Some(p) = trimmed.strip_prefix("file://localhost/") {
-            format!("/{p}")
-        } else if let Some(p) = trimmed.strip_prefix("file:///") {
-            format!("/{p}")
-        } else {
-            return None;
-        };
+        let p = trimmed
+            .strip_prefix("file://localhost/")
+            .or_else(|| trimmed.strip_prefix("file:///"))?;
+        let rest = format!("/{p}");
         let decoded = percent_decode_bytes(&rest)?;
         let os_str = std::ffi::OsStr::from_bytes(&decoded);
         paths.push(PathBuf::from(os_str));
