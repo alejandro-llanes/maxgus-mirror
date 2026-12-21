@@ -8,7 +8,7 @@ APP_NAME="Maxgus-mirror"
 APP_BUNDLE="${DIST_DIR}/${APP_NAME}.app"
 INSTALL_TO_APPS=false
 SIGN_IDENTITY=""
-APP_VERSION="1.0.0"
+APP_VERSION="1.1.0"
 
 for arg in "$@"; do
   case "${arg}" in
