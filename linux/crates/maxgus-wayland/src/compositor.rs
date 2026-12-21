@@ -378,7 +378,19 @@ enum ClipboardEntry {
         uri_list: Arc<Vec<u8>>,
         gnome_copied: Arc<Vec<u8>>,
         plain_paths: Arc<Vec<u8>>,
+        inline_image: Option<(String, Arc<Vec<u8>>)>,
     },
+}
+
+fn single_file_image_mime(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
 }
 
 impl ClipboardEntry {
@@ -391,10 +403,19 @@ impl ClipboardEntry {
                         bytes = cb.data.len(),
                         "staged remote clipboard files on Linux"
                     );
+                    let inline_image = if staged.top_level_paths.len() == 1 {
+                        let p = &staged.top_level_paths[0];
+                        single_file_image_mime(p).and_then(|mime| {
+                            std::fs::read(p).ok().map(|bytes| (mime.to_string(), Arc::new(bytes)))
+                        })
+                    } else {
+                        None
+                    };
                     Some(Self::Files {
                         uri_list: Arc::new(staged.uri_list),
                         gnome_copied: Arc::new(staged.gnome_copied),
                         plain_paths: Arc::new(staged.plain_paths),
+                        inline_image,
                     })
                 }
                 Err(err) => {
@@ -417,7 +438,13 @@ impl ClipboardEntry {
                 uri_list,
                 gnome_copied,
                 plain_paths,
+                inline_image,
             } => {
+                if let Some((img_mime, img_bytes)) = inline_image
+                    && requested_mime == img_mime
+                {
+                    return Arc::clone(img_bytes);
+                }
                 if requested_mime == "x-special/gnome-copied-files" {
                     Arc::clone(gnome_copied)
                 } else if requested_mime == "text/uri-list" {
@@ -686,9 +713,12 @@ impl CompositorState {
             dev.data_offer(&offer);
 
             match &entry {
-                ClipboardEntry::Files { .. } => {
+                ClipboardEntry::Files { inline_image, .. } => {
                     offer.offer("text/uri-list".to_string());
                     offer.offer("x-special/gnome-copied-files".to_string());
+                    if let Some((img_mime, _)) = inline_image {
+                        offer.offer(img_mime.clone());
+                    }
                     offer.offer("text/plain;charset=utf-8".to_string());
                     offer.offer("text/plain".to_string());
                     offer.offer("UTF8_STRING".to_string());

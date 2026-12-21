@@ -181,6 +181,9 @@ public enum ClipboardFileBundle {
     }
 
     private static func resolveLocalURL(_ url: URL) -> URL {
+        if let filePath = (url as NSURL).filePathURL {
+            return filePath.standardizedFileURL
+        }
         let std = url.standardizedFileURL
         if std.path.hasPrefix("/.file/") {
             return std.resolvingSymlinksInPath()
@@ -406,6 +409,9 @@ public final class ClipboardBridge {
         let fileURLs = (rawObjects ?? []).filter(\.isFileURL)
         if !fileURLs.isEmpty {
             let normalizedPaths = Set(fileURLs.map { url -> String in
+                if let filePath = (url as NSURL).filePathURL {
+                    return filePath.standardizedFileURL.path
+                }
                 let std = url.standardizedFileURL
                 return std.path.hasPrefix("/.file/") ? std.resolvingSymlinksInPath().path : std.path
             })
