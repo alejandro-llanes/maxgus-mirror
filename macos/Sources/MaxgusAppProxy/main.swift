@@ -262,10 +262,8 @@ private final class ProxyAppDelegate: NSObject, NSApplicationDelegate {
     private func setupClipboardBridge() {
         clipboardBridge.isEnabled = clipboardSyncEnabled
         clipboardBridge.onLocalClipboardChanged = { [weak self] mimeType, data in
-            Task { @MainActor [weak self] in
-                guard let self, self.clipboardSyncEnabled else { return }
-                try? await self.client.sendClipboardUpdate(mimeType: mimeType, data: data)
-            }
+            guard let self, self.clipboardSyncEnabled else { return }
+            try? await self.client.sendClipboardUpdate(mimeType: mimeType, data: data)
         }
     }
 

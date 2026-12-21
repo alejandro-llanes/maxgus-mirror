@@ -1,21 +1,37 @@
 import AppKit
 import Foundation
 
-/// Cross-platform binary file bundle codec (`MXMF` v1, MIME `application/x-maxgus-files`)
+/// Cross-platform binary file bundle (`MXMF` v1) and streaming chunk (`MXMC` v1) codecs
 /// matching `linux/crates/maxgus-wayland/src/clipboard.rs` byte-for-byte.
 public enum ClipboardFileBundle {
     public static let mimeType = "application/x-maxgus-files"
-    private static let magic: [UInt8] = [0x4D, 0x58, 0x4D, 0x46] // "MXMF"
-    private static let version: UInt8 = 1
-    private static let maxEntries = 512
-    private static let flagDirectory: UInt8 = 1 << 0
-    private static let keepRecentBatches = 3
+    public static let chunkMimeType = "application/x-maxgus-files-chunk"
+    public static let inlineMaxBytes: UInt64 = 4 * 1024 * 1024
+    public static let chunkSize: Int = 4 * 1024 * 1024
+    public static let maxStreamBytes: UInt64 = 2 * 1024 * 1024 * 1024
+
+    fileprivate static let magic: [UInt8] = [0x4D, 0x58, 0x4D, 0x46] // "MXMF"
+    fileprivate static let chunkMagic: [UInt8] = [0x4D, 0x58, 0x4D, 0x43] // "MXMC"
+    fileprivate static let version: UInt8 = 1
+    fileprivate static let maxEntries = 512
+    fileprivate static let flagDirectory: UInt8 = 1 << 0
+    fileprivate static let flagFirstOfEntry: UInt8 = 1 << 1
+    fileprivate static let flagFinalOfTransfer: UInt8 = 1 << 2
+    fileprivate static let keepRecentBatches = 3
 
     private struct PackedEntry {
         let isDir: Bool
         let relPath: String
         let mode: UInt32
         let data: Data
+    }
+
+    private struct StreamPlanEntry {
+        let isDir: Bool
+        let sourceURL: URL
+        let relPath: String
+        let mode: UInt32
+        let size: UInt64
     }
 
     public enum BundleError: LocalizedError, Sendable {
@@ -34,6 +50,159 @@ public enum ClipboardFileBundle {
             case .unsafePath(let path): "Rejected unsafe path in clipboard bundle: \(path)"
             }
         }
+    }
+
+    /// Streams one or more local file/directory URLs to `emit(mimeType, payload)`:
+    /// - Small batches (<= 4 MiB) emit one `application/x-maxgus-files` (`MXMF` v1) message.
+    /// - Larger files/folders (> 4 MiB, up to 2 GiB) stream 4 MiB `application/x-maxgus-files-chunk`
+    ///   (`MXMC` v1) slices directly from disk without buffering the whole file in memory.
+    public static func stream(
+        urls: [URL],
+        maxTotalBytes: UInt64 = maxStreamBytes,
+        chunkSize: Int = chunkSize,
+        emit: (String, Data) async throws -> Void
+    ) async throws {
+        guard !urls.isEmpty else { throw BundleError.empty }
+        let chunkCap = max(64 * 1024, chunkSize)
+        let fm = FileManager.default
+
+        var plan: [StreamPlanEntry] = []
+        var totalBytes: UInt64 = 9
+        var usedRoots: Set<String> = []
+
+        for rawURL in urls where rawURL.isFileURL {
+            let resolved = resolveLocalURL(rawURL)
+            let base = resolved.lastPathComponent
+            guard !base.isEmpty, base != ".", base != ".." else { continue }
+
+            var rootName = base
+            var suffix = 2
+            while !usedRoots.insert(rootName).inserted {
+                rootName = "\(base)-\(suffix)"
+                suffix += 1
+            }
+
+            try collectPlanEntry(
+                url: resolved,
+                relPath: rootName,
+                fm: fm,
+                plan: &plan,
+                totalBytes: &totalBytes,
+                maxTotalBytes: maxTotalBytes,
+                depth: 0
+            )
+        }
+
+        guard !plan.isEmpty else { throw BundleError.empty }
+
+        // Fast single-shot path for small files/folders
+        if totalBytes <= inlineMaxBytes && totalBytes <= UInt64(chunkCap) {
+            let bundle = try pack(urls: urls, maxTotalBytes: Int(inlineMaxBytes))
+            try await emit(mimeType, bundle)
+            return
+        }
+
+        // Streaming chunked path (MXMC v1)
+        var transferID = UInt64.random(in: 1...UInt64.max)
+        if transferID == 0 { transferID = 1 }
+
+        for (idx, entry) in plan.enumerated() {
+            let isLastEntry = (idx + 1 == plan.count)
+            let relBytes = Data(entry.relPath.utf8)
+            guard relBytes.count <= Int(UInt16.max) else {
+                throw BundleError.invalidFormat("relative path too long")
+            }
+
+            if entry.isDir {
+                var flags = flagDirectory | flagFirstOfEntry
+                if isLastEntry { flags |= flagFinalOfTransfer }
+                let chunk = encodeChunk(
+                    transferID: transferID,
+                    flags: flags,
+                    mode: entry.mode,
+                    relBytes: relBytes,
+                    data: Data()
+                )
+                try await emit(chunkMimeType, chunk)
+                continue
+            }
+
+            if entry.size == 0 {
+                var flags = flagFirstOfEntry
+                if isLastEntry { flags |= flagFinalOfTransfer }
+                let chunk = encodeChunk(
+                    transferID: transferID,
+                    flags: flags,
+                    mode: entry.mode,
+                    relBytes: relBytes,
+                    data: Data()
+                )
+                try await emit(chunkMimeType, chunk)
+                continue
+            }
+
+            let handle = try FileHandle(forReadingFrom: entry.sourceURL)
+            defer { try? handle.close() }
+
+            var remaining = entry.size
+            var first = true
+            while remaining > 0 {
+                let toRead = Int(min(remaining, UInt64(chunkCap)))
+                let slice = try handle.read(upToCount: toRead) ?? Data()
+                if slice.isEmpty {
+                    if first || isLastEntry {
+                        var flags: UInt8 = first ? flagFirstOfEntry : 0
+                        if isLastEntry { flags |= flagFinalOfTransfer }
+                        let chunk = encodeChunk(
+                            transferID: transferID,
+                            flags: flags,
+                            mode: entry.mode,
+                            relBytes: relBytes,
+                            data: Data()
+                        )
+                        try await emit(chunkMimeType, chunk)
+                    }
+                    break
+                }
+                remaining = remaining >= UInt64(slice.count) ? remaining - UInt64(slice.count) : 0
+                var flags: UInt8 = first ? flagFirstOfEntry : 0
+                if remaining == 0 && isLastEntry {
+                    flags |= flagFinalOfTransfer
+                }
+                first = false
+
+                let chunk = encodeChunk(
+                    transferID: transferID,
+                    flags: flags,
+                    mode: entry.mode,
+                    relBytes: relBytes,
+                    data: slice
+                )
+                try await emit(chunkMimeType, chunk)
+            }
+        }
+    }
+
+    private static func encodeChunk(
+        transferID: UInt64,
+        flags: UInt8,
+        mode: UInt32,
+        relBytes: Data,
+        data: Data
+    ) -> Data {
+        var out = Data(capacity: 20 + relBytes.count + data.count)
+        out.append(contentsOf: chunkMagic)
+        out.append(version)
+        var tidBE = transferID.bigEndian
+        withUnsafeBytes(of: &tidBE) { out.append(contentsOf: $0) }
+        out.append(flags)
+        var modeBE = mode.bigEndian
+        withUnsafeBytes(of: &modeBE) { out.append(contentsOf: $0) }
+        var relLenBE = UInt16(relBytes.count).bigEndian
+        withUnsafeBytes(of: &relLenBE) { out.append(contentsOf: $0) }
+        out.append(relBytes)
+        out.append(data)
+        return out
     }
 
     /// Packs one or more local file/directory URLs into an `MXMF` v1 payload.
@@ -96,18 +265,7 @@ public enum ClipboardFileBundle {
     /// Unpacks an `MXMF` v1 payload into a private per-batch staging folder under `NSTemporaryDirectory()`
     /// and returns the top-level staged `file://` URLs suitable for `NSPasteboard.writeObjects`.
     public static func unpackAndStage(_ data: Data, rootDirectory: URL? = nil) throws -> [URL] {
-        let fm = FileManager.default
-        let root = rootDirectory ?? fm.temporaryDirectory
-            .appendingPathComponent("maxgus-clipboard", isDirectory: true)
-        try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
-
-        pruneOldBatches(in: root, keep: keepRecentBatches)
-
-        let batchDir = root.appendingPathComponent("copy-\(UUID().uuidString.prefix(12).lowercased())", isDirectory: true)
-        try fm.createDirectory(at: batchDir, withIntermediateDirectories: true)
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: batchDir.path)
-
+        let batchDir = try createStagingBatchDirectory(rootDirectory: rootDirectory)
         return try unpack(data, into: batchDir)
     }
 
@@ -180,6 +338,21 @@ public enum ClipboardFileBundle {
         return topLevelOrder.map { batchDir.appendingPathComponent($0) }
     }
 
+    fileprivate static func createStagingBatchDirectory(rootDirectory: URL? = nil) throws -> URL {
+        let fm = FileManager.default
+        let root = rootDirectory ?? fm.temporaryDirectory
+            .appendingPathComponent("maxgus-clipboard", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+
+        pruneOldBatches(in: root, keep: keepRecentBatches)
+
+        let batchDir = root.appendingPathComponent("copy-\(UUID().uuidString.prefix(12).lowercased())", isDirectory: true)
+        try fm.createDirectory(at: batchDir, withIntermediateDirectories: true)
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: batchDir.path)
+        return batchDir
+    }
+
     private static func resolveLocalURL(_ url: URL) -> URL {
         if let filePath = (url as NSURL).filePathURL {
             return filePath.standardizedFileURL
@@ -189,6 +362,75 @@ public enum ClipboardFileBundle {
             return std.resolvingSymlinksInPath()
         }
         return std
+    }
+
+    private static func collectPlanEntry(
+        url: URL,
+        relPath: String,
+        fm: FileManager,
+        plan: inout [StreamPlanEntry],
+        totalBytes: inout UInt64,
+        maxTotalBytes: UInt64,
+        depth: Int
+    ) throws {
+        guard depth <= 16 else { throw BundleError.invalidFormat("directory nesting limit exceeded") }
+        guard plan.count < maxEntries else { throw BundleError.tooManyEntries }
+
+        let targetURL = depth == 0 ? url.resolvingSymlinksInPath() : url
+        let attrs = try fm.attributesOfItem(atPath: targetURL.path)
+        if depth > 0 && (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+            return
+        }
+
+        let fileType = attrs[.type] as? FileAttributeType
+        let rawMode = (attrs[.posixPermissions] as? NSNumber)?.uint32Value ?? 0
+        let mode = rawMode & 0o777
+        let overhead = UInt64(1 + 2 + relPath.utf8.count + 4 + 8)
+
+        if fileType == .typeDirectory {
+            totalBytes += overhead
+            guard totalBytes <= maxTotalBytes else {
+                throw BundleError.sizeLimitExceeded(Int(maxTotalBytes / (1024 * 1024)))
+            }
+            plan.append(StreamPlanEntry(
+                isDir: true,
+                sourceURL: targetURL,
+                relPath: relPath,
+                mode: mode == 0 ? 0o755 : mode,
+                size: 0
+            ))
+            let children = try fm.contentsOfDirectory(
+                at: targetURL,
+                includingPropertiesForKeys: nil,
+                options: []
+            ).sorted { $0.lastPathComponent < $1.lastPathComponent }
+            for child in children {
+                let name = child.lastPathComponent
+                guard !name.isEmpty, name != ".", name != ".." else { continue }
+                try collectPlanEntry(
+                    url: child,
+                    relPath: "\(relPath)/\(name)",
+                    fm: fm,
+                    plan: &plan,
+                    totalBytes: &totalBytes,
+                    maxTotalBytes: maxTotalBytes,
+                    depth: depth + 1
+                )
+            }
+        } else if fileType == .typeRegular {
+            let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+            totalBytes += overhead + size
+            guard totalBytes <= maxTotalBytes else {
+                throw BundleError.sizeLimitExceeded(Int(maxTotalBytes / (1024 * 1024)))
+            }
+            plan.append(StreamPlanEntry(
+                isDir: false,
+                sourceURL: targetURL,
+                relPath: relPath,
+                mode: mode == 0 ? 0o644 : mode,
+                size: size
+            ))
+        }
     }
 
     private static func collectEntry(
@@ -268,7 +510,7 @@ public enum ClipboardFileBundle {
         }
     }
 
-    private static func sanitizeRelativeComponents(_ raw: String) throws -> [String] {
+    fileprivate static func sanitizeRelativeComponents(_ raw: String) throws -> [String] {
         guard !raw.isEmpty, !raw.hasPrefix("/"), !raw.contains("\0"), !raw.contains("\\") else {
             throw BundleError.unsafePath(raw)
         }
@@ -302,18 +544,18 @@ public enum ClipboardFileBundle {
         }
     }
 
-    private static func readUInt16BE(_ data: Data, at offset: Int) -> UInt16 {
+    fileprivate static func readUInt16BE(_ data: Data, at offset: Int) -> UInt16 {
         (UInt16(data[offset]) << 8) | UInt16(data[offset + 1])
     }
 
-    private static func readUInt32BE(_ data: Data, at offset: Int) -> UInt32 {
+    fileprivate static func readUInt32BE(_ data: Data, at offset: Int) -> UInt32 {
         (UInt32(data[offset]) << 24)
             | (UInt32(data[offset + 1]) << 16)
             | (UInt32(data[offset + 2]) << 8)
             | UInt32(data[offset + 3])
     }
 
-    private static func readUInt64BE(_ data: Data, at offset: Int) -> UInt64 {
+    fileprivate static func readUInt64BE(_ data: Data, at offset: Int) -> UInt64 {
         var value: UInt64 = 0
         for i in 0..<8 {
             value = (value << 8) | UInt64(data[offset + i])
@@ -322,19 +564,134 @@ public enum ClipboardFileBundle {
     }
 }
 
-/// Monitors `NSPasteboard.general` on macOS and synchronizes files, text, and images
-/// bidirectionally with the remote Linux daemon while preventing echo loops.
+/// Stateful disk-streaming assembler for incoming `application/x-maxgus-files-chunk` (`MXMC` v1)
+/// transfers from Linux to macOS, supporting files and folders up to 2 GiB with ~4 MiB RAM usage.
+public final class ClipboardChunkAssembler {
+    private let rootDirectory: URL?
+    private var activeTransferID: UInt64?
+    private var batchDir: URL?
+    private var topLevelOrder: [String] = []
+    private var topLevelSeen: Set<String> = []
+    private var totalWritten: UInt64 = 0
+
+    public init(rootDirectory: URL? = nil) {
+        self.rootDirectory = rootDirectory
+    }
+
+    public func reset() {
+        activeTransferID = nil
+        batchDir = nil
+        topLevelOrder.removeAll()
+        topLevelSeen.removeAll()
+        totalWritten = 0
+    }
+
+    /// Ingests one `MXMC` v1 chunk. Returns the staged top-level `[URL]` once the final chunk completes.
+    public func ingestChunk(_ rawChunk: Data) throws -> [URL]? {
+        let data = rawChunk.startIndex == 0 ? rawChunk : Data(rawChunk)
+        guard data.count >= 20 else {
+            throw ClipboardFileBundle.BundleError.invalidFormat("chunk truncated")
+        }
+        guard Array(data[0..<4]) == ClipboardFileBundle.chunkMagic else {
+            throw ClipboardFileBundle.BundleError.invalidFormat("bad chunk magic")
+        }
+        guard data[4] == ClipboardFileBundle.version else {
+            throw ClipboardFileBundle.BundleError.invalidFormat("unsupported chunk version \(data[4])")
+        }
+
+        let transferID = ClipboardFileBundle.readUInt64BE(data, at: 5)
+        let flags = data[13]
+        let isDir = (flags & ClipboardFileBundle.flagDirectory) != 0
+        let isFirst = (flags & ClipboardFileBundle.flagFirstOfEntry) != 0
+        let isFinal = (flags & ClipboardFileBundle.flagFinalOfTransfer) != 0
+        let mode = ClipboardFileBundle.readUInt32BE(data, at: 14)
+        let relLen = Int(ClipboardFileBundle.readUInt16BE(data, at: 18))
+        guard 20 + relLen <= data.count else {
+            throw ClipboardFileBundle.BundleError.invalidFormat("chunk relative path truncated")
+        }
+        guard let relStr = String(data: data[20..<(20 + relLen)], encoding: .utf8) else {
+            throw ClipboardFileBundle.BundleError.invalidFormat("non-UTF8 relative path")
+        }
+        let payload = data[(20 + relLen)...]
+        let components = try ClipboardFileBundle.sanitizeRelativeComponents(relStr)
+
+        let fm = FileManager.default
+        if activeTransferID != transferID {
+            if let oldDir = batchDir {
+                try? fm.removeItem(at: oldDir)
+            }
+            reset()
+            batchDir = try ClipboardFileBundle.createStagingBatchDirectory(rootDirectory: rootDirectory)
+            activeTransferID = transferID
+        }
+
+        totalWritten += UInt64(payload.count)
+        guard totalWritten <= ClipboardFileBundle.maxStreamBytes else {
+            reset()
+            throw ClipboardFileBundle.BundleError.sizeLimitExceeded(
+                Int(ClipboardFileBundle.maxStreamBytes / (1024 * 1024))
+            )
+        }
+
+        guard let batchDir else {
+            throw ClipboardFileBundle.BundleError.invalidFormat("missing staging directory")
+        }
+
+        if let first = components.first, topLevelSeen.insert(first).inserted {
+            topLevelOrder.append(first)
+        }
+
+        var target = batchDir
+        for comp in components {
+            target.appendPathComponent(comp, isDirectory: false)
+        }
+
+        if isDir {
+            try fm.createDirectory(at: target, withIntermediateDirectories: true)
+            let safeMode = Int((mode & 0o777) | 0o700)
+            try? fm.setAttributes([.posixPermissions: safeMode], ofItemAtPath: target.path)
+        } else {
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if isFirst {
+                fm.createFile(atPath: target.path, contents: Data(payload), attributes: [
+                    .posixPermissions: Int((mode & 0o777) | 0o600),
+                ])
+            } else {
+                if !fm.fileExists(atPath: target.path) {
+                    fm.createFile(atPath: target.path, contents: nil)
+                }
+                if !payload.isEmpty {
+                    let handle = try FileHandle(forWritingTo: target)
+                    defer { try? handle.close() }
+                    try handle.seekToEnd()
+                    try handle.write(contentsOf: payload)
+                }
+            }
+        }
+
+        if isFinal {
+            let urls = topLevelOrder.map { batchDir.appendingPathComponent($0) }
+            reset()
+            return urls
+        }
+        return nil
+    }
+}
+
+/// Monitors `NSPasteboard.general` on macOS and synchronizes files (up to 2 GiB via
+/// 4 MiB streaming chunks), text, and images bidirectionally with the remote Linux daemon.
 @MainActor
 public final class ClipboardBridge {
     public static let maxClipboardBytes = 50 * 1024 * 1024
 
     public var isEnabled: Bool = true
-    public var onLocalClipboardChanged: ((_ mimeType: String, _ data: Data) -> Void)?
+    public var onLocalClipboardChanged: (@MainActor (_ mimeType: String, _ data: Data) async -> Void)?
 
     private var timer: Timer?
     private var lastSyncedChangeCount: Int
     private var lastAppliedFilePaths: Set<String> = []
-    private var packGeneration: UInt64 = 0
+    private var streamTask: Task<Void, Never>?
+    private let chunkAssembler = ClipboardChunkAssembler()
 
     public init() {
         self.lastSyncedChangeCount = NSPasteboard.general.changeCount
@@ -353,6 +710,8 @@ public final class ClipboardBridge {
     public func stop() {
         timer?.invalidate()
         timer = nil
+        streamTask?.cancel()
+        streamTask = nil
     }
 
     /// Pushes the current macOS clipboard immediately (e.g., right after connecting).
@@ -366,15 +725,22 @@ public final class ClipboardBridge {
     public func applyRemoteClipboard(mimeType: String, data: Data) {
         guard isEnabled, !data.isEmpty, data.count <= Self.maxClipboardBytes else { return }
         let pb = NSPasteboard.general
+
+        if mimeType == ClipboardFileBundle.chunkMimeType {
+            if let stagedURLs = try? chunkAssembler.ingestChunk(data), !stagedURLs.isEmpty {
+                applyStagedFileURLs(stagedURLs, to: pb)
+            }
+            return
+        }
+
+        chunkAssembler.reset()
+
         if mimeType == ClipboardFileBundle.mimeType {
             guard let stagedURLs = try? ClipboardFileBundle.unpackAndStage(data),
                   !stagedURLs.isEmpty else {
                 return
             }
-            pb.clearContents()
-            pb.writeObjects(stagedURLs as [NSURL])
-            lastAppliedFilePaths = Set(stagedURLs.map { $0.standardizedFileURL.path })
-            lastSyncedChangeCount = pb.changeCount
+            applyStagedFileURLs(stagedURLs, to: pb)
         } else if mimeType.hasPrefix("text/plain") {
             guard let text = String(data: data, encoding: .utf8) else { return }
             lastAppliedFilePaths.removeAll()
@@ -387,6 +753,13 @@ public final class ClipboardBridge {
             pb.setData(data, forType: .png)
             lastSyncedChangeCount = pb.changeCount
         }
+    }
+
+    private func applyStagedFileURLs(_ stagedURLs: [URL], to pb: NSPasteboard) {
+        pb.clearContents()
+        pb.writeObjects(stagedURLs as [NSURL])
+        lastAppliedFilePaths = Set(stagedURLs.map { $0.standardizedFileURL.path })
+        lastSyncedChangeCount = pb.changeCount
     }
 
     private func pollPasteboard() {
@@ -420,35 +793,39 @@ public final class ClipboardBridge {
             }
             lastAppliedFilePaths.removeAll()
 
-            packGeneration &+= 1
-            let gen = packGeneration
-            let maxBytes = Self.maxClipboardBytes
-            let deliver: @MainActor @Sendable (Data) -> Void = { [weak self] packed in
-                guard let self, self.isEnabled, self.packGeneration == gen else { return }
-                self.onLocalClipboardChanged?(ClipboardFileBundle.mimeType, packed)
+            streamTask?.cancel()
+            let deliver: @MainActor @Sendable (String, Data) async -> Void = { [weak self] mime, payload in
+                guard let self, self.isEnabled, !Task.isCancelled else { return }
+                await self.onLocalClipboardChanged?(mime, payload)
             }
-            Task.detached(priority: .userInitiated) {
-                if let packed = try? ClipboardFileBundle.pack(urls: fileURLs, maxTotalBytes: maxBytes) {
-                    await deliver(packed)
+            streamTask = Task.detached(priority: .userInitiated) {
+                try? await ClipboardFileBundle.stream(urls: fileURLs) { mime, payload in
+                    try Task.checkCancellation()
+                    await deliver(mime, payload)
                 }
             }
             return
         }
 
         lastAppliedFilePaths.removeAll()
+        streamTask?.cancel()
 
         // 2. Plain text
         if let text = pb.string(forType: .string), !text.isEmpty {
             let data = Data(text.utf8)
             if data.count <= Self.maxClipboardBytes {
-                onLocalClipboardChanged?("text/plain;charset=utf-8", data)
+                streamTask = Task { @MainActor [weak self] in
+                    await self?.onLocalClipboardChanged?("text/plain;charset=utf-8", data)
+                }
                 return
             }
         }
 
         // 3. PNG image
         if let png = pb.data(forType: .png), !png.isEmpty, png.count <= Self.maxClipboardBytes {
-            onLocalClipboardChanged?("image/png", png)
+            streamTask = Task { @MainActor [weak self] in
+                await self?.onLocalClipboardChanged?("image/png", png)
+            }
             return
         }
 
@@ -459,7 +836,9 @@ public final class ClipboardBridge {
            let png = rep.representation(using: .png, properties: [:]),
            !png.isEmpty,
            png.count <= Self.maxClipboardBytes {
-            onLocalClipboardChanged?("image/png", png)
+            streamTask = Task { @MainActor [weak self] in
+                await self?.onLocalClipboardChanged?("image/png", png)
+            }
         }
     }
 }

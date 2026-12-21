@@ -16,6 +16,10 @@ use uuid::Uuid;
 
 use crate::allocate_display_name;
 use crate::audio::{AudioRoutingState, SharedAudioRouting, new_shared_audio_routing};
+use crate::clipboard::{
+    ClipboardChunkAssembler, MIME_MAXGUS_FILES, MIME_MAXGUS_FILES_CHUNK, MIME_MAXGUS_STAGED_URIS,
+    unpack_and_stage,
+};
 use crate::compositor::spawn_wayland_compositor;
 
 /// Cross-connection registry of active sessions so a dedicated separate QUIC/UDP
@@ -66,6 +70,7 @@ pub struct SessionManager {
     global_registry: Option<Arc<GlobalSessionRegistry>>,
     audio_routing: SharedAudioRouting,
     shared_clipboard: Mutex<Option<DataClipboardUpdate>>,
+    clipboard_assembler: Mutex<ClipboardChunkAssembler>,
     next_stream_id: Mutex<u64>,
 }
 
@@ -82,6 +87,7 @@ impl SessionManager {
             global_registry: None,
             audio_routing: new_shared_audio_routing(),
             shared_clipboard: Mutex::new(None),
+            clipboard_assembler: Mutex::new(ClipboardChunkAssembler::new()),
             next_stream_id: Mutex::new(1),
         }
     }
@@ -95,18 +101,66 @@ impl SessionManager {
             global_registry: Some(global_registry),
             audio_routing,
             shared_clipboard: Mutex::new(None),
+            clipboard_assembler: Mutex::new(ClipboardChunkAssembler::new()),
             next_stream_id: Mutex::new(1),
         }
     }
 
     /// Updates the shared host clipboard and broadcasts it to all active Wayland sessions
     /// (optionally skipping `exclude_session_id` to avoid echoing back to the source app).
+    ///
+    /// Handles streaming chunked file transfers (`application/x-maxgus-files-chunk`) by
+    /// assembling them once into `/tmp/maxgus-clipboard-<user>/` and broadcasting only the
+    /// lightweight staged `file://` URIs to all Wayland sessions once complete.
     pub async fn update_clipboard(
         &self,
         clipboard: DataClipboardUpdate,
         exclude_session_id: Option<&str>,
     ) {
-        *self.shared_clipboard.lock().await = Some(clipboard.clone());
+        let effective = if clipboard.mime_type == MIME_MAXGUS_FILES_CHUNK {
+            let mut assembler = self.clipboard_assembler.lock().await;
+            match assembler.ingest_chunk(&clipboard.data) {
+                Ok(Some(staged)) => {
+                    info!(
+                        count = staged.top_level_paths.len(),
+                        "completed chunked macOS clipboard file transfer on Linux"
+                    );
+                    DataClipboardUpdate {
+                        mime_type: MIME_MAXGUS_STAGED_URIS.to_string(),
+                        data: staged.uri_list,
+                    }
+                }
+                Ok(None) => return,
+                Err(err) => {
+                    warn!(%err, "failed to ingest macOS clipboard file chunk");
+                    return;
+                }
+            }
+        } else if clipboard.mime_type == MIME_MAXGUS_FILES {
+            self.clipboard_assembler.lock().await.reset();
+            match unpack_and_stage(&clipboard.data) {
+                Ok(staged) => {
+                    info!(
+                        count = staged.top_level_paths.len(),
+                        bytes = clipboard.data.len(),
+                        "staged macOS clipboard files on Linux"
+                    );
+                    DataClipboardUpdate {
+                        mime_type: MIME_MAXGUS_STAGED_URIS.to_string(),
+                        data: staged.uri_list,
+                    }
+                }
+                Err(err) => {
+                    warn!(%err, "failed to stage macOS clipboard file bundle");
+                    return;
+                }
+            }
+        } else {
+            self.clipboard_assembler.lock().await.reset();
+            clipboard
+        };
+
+        *self.shared_clipboard.lock().await = Some(effective.clone());
         let targets: Vec<Arc<LaunchedSession>> = self
             .sessions
             .lock()
@@ -118,7 +172,7 @@ impl SessionManager {
         for session in targets {
             let _ = session
                 .incoming_tx
-                .try_send(DataMessage::ClipboardUpdate(clipboard.clone()));
+                .try_send(DataMessage::ClipboardUpdate(effective.clone()));
         }
     }
 

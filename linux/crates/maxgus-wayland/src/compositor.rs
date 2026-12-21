@@ -68,7 +68,9 @@ use wayland_server::{
 };
 
 use crate::clipboard::{
-    MAX_CLIPBOARD_BYTES, MIME_MAXGUS_FILES, pack_paths, parse_file_uris, unpack_and_stage,
+    CLIPBOARD_CHUNK_SIZE, MAX_CLIPBOARD_BYTES, MAX_STREAM_CLIPBOARD_BYTES, MIME_MAXGUS_FILES,
+    MIME_MAXGUS_STAGED_URIS, StagedClipboardFiles, parse_file_uris, staged_files_from_paths,
+    stream_paths_for_clipboard, unpack_and_stage,
 };
 use crate::compress_shm_delta;
 use crate::keymap::create_keymap_fd;
@@ -394,8 +396,30 @@ fn single_file_image_mime(path: &std::path::Path) -> Option<&'static str> {
 }
 
 impl ClipboardEntry {
+    fn from_staged(staged: StagedClipboardFiles) -> Self {
+        let inline_image = if staged.top_level_paths.len() == 1 {
+            let p = &staged.top_level_paths[0];
+            single_file_image_mime(p).and_then(|mime| {
+                std::fs::read(p)
+                    .ok()
+                    .map(|bytes| (mime.to_string(), Arc::new(bytes)))
+            })
+        } else {
+            None
+        };
+        Self::Files {
+            uri_list: Arc::new(staged.uri_list),
+            gnome_copied: Arc::new(staged.gnome_copied),
+            plain_paths: Arc::new(staged.plain_paths),
+            inline_image,
+        }
+    }
+
     fn from_update(cb: DataClipboardUpdate) -> Option<Self> {
-        if cb.mime_type == MIME_MAXGUS_FILES {
+        if cb.mime_type == MIME_MAXGUS_STAGED_URIS {
+            let paths = parse_file_uris(&cb.data, false)?;
+            Some(Self::from_staged(staged_files_from_paths(paths)))
+        } else if cb.mime_type == MIME_MAXGUS_FILES {
             match unpack_and_stage(&cb.data) {
                 Ok(staged) => {
                     info!(
@@ -403,20 +427,7 @@ impl ClipboardEntry {
                         bytes = cb.data.len(),
                         "staged remote clipboard files on Linux"
                     );
-                    let inline_image = if staged.top_level_paths.len() == 1 {
-                        let p = &staged.top_level_paths[0];
-                        single_file_image_mime(p).and_then(|mime| {
-                            std::fs::read(p).ok().map(|bytes| (mime.to_string(), Arc::new(bytes)))
-                        })
-                    } else {
-                        None
-                    };
-                    Some(Self::Files {
-                        uri_list: Arc::new(staged.uri_list),
-                        gnome_copied: Arc::new(staged.gnome_copied),
-                        plain_paths: Arc::new(staged.plain_paths),
-                        inline_image,
-                    })
+                    Some(Self::from_staged(staged))
                 }
                 Err(err) => {
                     warn!(%err, "failed to stage remote clipboard file bundle");
@@ -2983,46 +2994,72 @@ impl Dispatch<WlDataDevice, ()> for CompositorState {
                         && !buf.is_empty()
                         && buf.len() <= MAX_CLIPBOARD_BYTES
                     {
-                        let (out_mime, out_data) = if normalized_mime == "text/uri-list"
+                        if normalized_mime == "text/uri-list"
                             || normalized_mime == "x-special/gnome-copied-files"
                         {
                             let is_gnome = normalized_mime == "x-special/gnome-copied-files";
                             if let Some(paths) = parse_file_uris(&buf, is_gnome) {
-                                match pack_paths(&paths, MAX_CLIPBOARD_BYTES) {
-                                    Ok(bundle) => {
-                                        info!(
-                                            files = paths.len(),
-                                            bytes = bundle.len(),
-                                            "relaying Linux clipboard files -> macOS"
-                                        );
-                                        (MIME_MAXGUS_FILES.to_string(), bundle)
-                                    }
-                                    Err(err) => {
-                                        warn!(%err, "cannot pack Linux clipboard files; falling back to plain path text");
-                                        let fallback = paths
-                                            .iter()
-                                            .map(|p| p.to_string_lossy().into_owned())
-                                            .collect::<Vec<_>>()
-                                            .join("\n")
-                                            .into_bytes();
-                                        ("text/plain;charset=utf-8".to_string(), fallback)
-                                    }
+                                // Share original Linux file URIs immediately with other Linux sessions
+                                let staged_local = staged_files_from_paths(paths.clone());
+                                let _ = outgoing.blocking_send(DataMessage::ClipboardUpdate(
+                                    DataClipboardUpdate {
+                                        mime_type: MIME_MAXGUS_STAGED_URIS.to_string(),
+                                        data: staged_local.uri_list,
+                                    },
+                                ));
+
+                                info!(
+                                    files = paths.len(),
+                                    "streaming Linux clipboard files -> macOS"
+                                );
+                                let stream_res = stream_paths_for_clipboard(
+                                    &paths,
+                                    MAX_STREAM_CLIPBOARD_BYTES,
+                                    CLIPBOARD_CHUNK_SIZE,
+                                    |mime, data| {
+                                        outgoing
+                                            .blocking_send(DataMessage::ClipboardUpdate(
+                                                DataClipboardUpdate {
+                                                    mime_type: mime,
+                                                    data,
+                                                },
+                                            ))
+                                            .map_err(|_| "clipboard channel closed".to_string())
+                                    },
+                                );
+                                if let Err(err) = stream_res {
+                                    warn!(%err, "cannot stream Linux clipboard files; falling back to plain path text");
+                                    let fallback = paths
+                                        .iter()
+                                        .map(|p| p.to_string_lossy().into_owned())
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                        .into_bytes();
+                                    let _ = outgoing.blocking_send(DataMessage::ClipboardUpdate(
+                                        DataClipboardUpdate {
+                                            mime_type: "text/plain;charset=utf-8".to_string(),
+                                            data: fallback,
+                                        },
+                                    ));
                                 }
                             } else {
                                 // Non-file URI (e.g. https:// link copied in a browser): relay as text
-                                ("text/plain;charset=utf-8".to_string(), buf)
+                                let _ = outgoing.blocking_send(DataMessage::ClipboardUpdate(
+                                    DataClipboardUpdate {
+                                        mime_type: "text/plain;charset=utf-8".to_string(),
+                                        data: buf,
+                                    },
+                                ));
                             }
                         } else {
-                            (normalized_mime, buf)
-                        };
-
-                        debug!(mime = %out_mime, bytes = out_data.len(), "relaying Linux clipboard -> macOS");
-                        let _ = outgoing.blocking_send(DataMessage::ClipboardUpdate(
-                            DataClipboardUpdate {
-                                mime_type: out_mime,
-                                data: out_data,
-                            },
-                        ));
+                            debug!(mime = %normalized_mime, bytes = buf.len(), "relaying Linux clipboard -> macOS");
+                            let _ = outgoing.blocking_send(DataMessage::ClipboardUpdate(
+                                DataClipboardUpdate {
+                                    mime_type: normalized_mime,
+                                    data: buf,
+                                },
+                            ));
+                        }
                     }
                 });
             }

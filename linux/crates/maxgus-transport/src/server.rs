@@ -829,10 +829,21 @@ async fn run_data_plane_stream(
                     continue;
                 }
                 DataMessage::ClipboardUpdate(cb) => {
-                    // Propagate Linux app copy to all other active Linux sessions too.
-                    sessions_for_out
-                        .update_clipboard(cb.clone(), Some(&sid_for_out))
-                        .await;
+                    if cb.mime_type == maxgus_wayland::clipboard::MIME_MAXGUS_STAGED_URIS {
+                        // Internal Linux-to-Linux file URIs: share with other Linux sessions only.
+                        sessions_for_out
+                            .update_clipboard(cb.clone(), Some(&sid_for_out))
+                            .await;
+                        continue;
+                    }
+                    if cb.mime_type != maxgus_wayland::clipboard::MIME_MAXGUS_FILES_CHUNK
+                        && cb.mime_type != maxgus_wayland::clipboard::MIME_MAXGUS_FILES
+                    {
+                        // Propagate Linux app copy to all other active Linux sessions too.
+                        sessions_for_out
+                            .update_clipboard(cb.clone(), Some(&sid_for_out))
+                            .await;
+                    }
                 }
                 _ => {}
             }

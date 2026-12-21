@@ -983,7 +983,10 @@ public final class QUICControlClient: @unchecked Sendable {
     }
 
     public func sendClipboardUpdate(mimeType: String, data: Data) async throws {
-        _ = try await sendRequest(.clipboardUpdate(ClipboardUpdate(mimeType: mimeType, data: data)))
+        _ = try await sendRequest(
+            .clipboardUpdate(ClipboardUpdate(mimeType: mimeType, data: data)),
+            highPriority: false
+        )
     }
 
     public func sendRequest(

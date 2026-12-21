@@ -920,11 +920,9 @@ final class MultiServerWorkspaceModel {
 
         clipboardBridge.isEnabled = true
         clipboardBridge.onLocalClipboardChanged = { [weak self] mimeType, data in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                for server in self.servers where server.isConnected && server.profile.clipboardSyncEnabled {
-                    await server.sendClipboardUpdate(mimeType: mimeType, data: data)
-                }
+            guard let self else { return }
+            for server in self.servers where server.isConnected && server.profile.clipboardSyncEnabled {
+                await server.sendClipboardUpdate(mimeType: mimeType, data: data)
             }
         }
         clipboardBridge.start()

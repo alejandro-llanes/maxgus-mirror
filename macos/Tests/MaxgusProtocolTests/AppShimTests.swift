@@ -165,4 +165,49 @@ struct AppShimTests {
             _ = try ClipboardFileBundle.unpack(bad, into: dstDir)
         }
     }
+
+    @Test("ClipboardFileBundle.stream and ClipboardChunkAssembler roundtrip multi-chunk large files")
+    func clipboardChunkedStreamRoundtrip() async throws {
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory
+            .appendingPathComponent("maxgus-chunk-test-\(UUID().uuidString)", isDirectory: true)
+        let srcDir = tmpRoot.appendingPathComponent("src", isDirectory: true)
+        let subDir = srcDir.appendingPathComponent("Pkg", isDirectory: true)
+        let stageRoot = tmpRoot.appendingPathComponent("stage", isDirectory: true)
+        try fm.createDirectory(at: subDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        // 200 KiB payload streamed in 64 KiB chunks -> 4 chunks for .rpm + dir + empty file
+        let bigPayload = Data((0..<200_000).map { UInt8($0 % 251) })
+        let rpmURL = srcDir.appendingPathComponent("opencode-desktop-linux-x86_64.rpm")
+        let emptyURL = subDir.appendingPathComponent("empty.txt")
+        try bigPayload.write(to: rpmURL)
+        try Data().write(to: emptyURL)
+
+        var emitted: [(String, Data)] = []
+        try await ClipboardFileBundle.stream(
+            urls: [rpmURL, subDir],
+            maxTotalBytes: ClipboardFileBundle.maxStreamBytes,
+            chunkSize: 64 * 1024
+        ) { mime, data in
+            emitted.append((mime, data))
+        }
+
+        #expect(emitted.count >= 5)
+        #expect(emitted.allSatisfy { $0.0 == ClipboardFileBundle.chunkMimeType })
+        #expect(String(data: emitted[0].1.subdata(in: 0..<4), encoding: .ascii) == "MXMC")
+
+        let assembler = ClipboardChunkAssembler(rootDirectory: stageRoot)
+        var finalURLs: [URL]?
+        for (_, chunk) in emitted {
+            #expect(finalURLs == nil)
+            finalURLs = try assembler.ingestChunk(chunk)
+        }
+
+        let staged = try #require(finalURLs)
+        #expect(staged.count == 2)
+        #expect(staged[0].lastPathComponent == "opencode-desktop-linux-x86_64.rpm")
+        #expect(try Data(contentsOf: staged[0]) == bigPayload)
+        #expect(try Data(contentsOf: staged[1].appendingPathComponent("empty.txt")).isEmpty)
+    }
 }
